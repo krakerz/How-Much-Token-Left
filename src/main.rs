@@ -4,10 +4,17 @@ mod cache;
 mod cli;
 mod config;
 mod format;
+mod gui;
+mod icons;
 mod model;
+mod providers;
+mod pty_probe;
+mod tray;
+mod update;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -46,15 +53,15 @@ fn main() -> ExitCode {
 }
 
 fn run(opts: RunOptions) -> Result<ExitCode> {
-    let cfg = match &opts.config_path {
-        Some(path) => Config::load(path)?,
-        None => Config::load(&config::default_config_path()?)?,
+    let config_path = match &opts.config_path {
+        Some(path) => path.clone(),
+        None => config::default_config_path()?,
     };
-
-    let snapshot = load_or_empty_snapshot(&opts, cfg.refresh_seconds)?;
+    let cfg = Config::load(&config_path)?;
 
     match opts.mode {
         RunMode::Cli => {
+            let snapshot = load_or_probe_snapshot(&opts, &cfg)?;
             let color = if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
             {
                 ColorMode::Always
@@ -65,33 +72,75 @@ fn run(opts: RunOptions) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         RunMode::Json => {
+            let snapshot = load_or_probe_snapshot(&opts, &cfg)?;
             println!("{}", format::format_json(&snapshot)?);
             Ok(ExitCode::SUCCESS)
         }
         RunMode::Waybar => {
+            let snapshot = load_or_probe_snapshot(&opts, &cfg)?;
             println!("{}", format::format_waybar(&snapshot)?);
             Ok(ExitCode::SUCCESS)
         }
         RunMode::Gui => {
-            eprintln!("GUI mode is planned for Phase 3; use --cli, --json, or --waybar.");
-            Ok(ExitCode::from(1))
+            let now = Utc::now();
+            let cache_path = cache::default_cache_path()?;
+            let cached = cache::load(&cache_path)?;
+            let trigger_initial_refresh = opts.refresh
+                || cached.as_ref().is_none_or(|snap| {
+                    !cache::is_fresh(snap, now, cfg.refresh_seconds)
+                        || !snap.covers_providers(&cfg.enabled_providers)
+                });
+            let initial_snapshot = cached.unwrap_or_else(|| QuotaSnapshot {
+                generated_at: now,
+                reports: Vec::new(),
+            });
+
+            if std::env::var_os(gui::GUI_CHILD_ENV).is_some() {
+                match gui::run_gui(cfg, config_path, initial_snapshot, trigger_initial_refresh)? {
+                    gui::GuiExit::QuitAll => Ok(ExitCode::from(gui::EXIT_QUIT_ALL)),
+                    gui::GuiExit::RestartAfterUpdate => {
+                        Ok(ExitCode::from(gui::EXIT_RESTART_UPDATE))
+                    }
+                    gui::GuiExit::CloseWindow => Ok(ExitCode::SUCCESS),
+                }
+            } else if tray::run_tray_host(
+                cfg.clone(),
+                config_path.clone(),
+                opts.config_path.clone(),
+                initial_snapshot.clone(),
+                opts.start_in_tray,
+                trigger_initial_refresh,
+            )? {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                if gui::run_gui(cfg, config_path, initial_snapshot, trigger_initial_refresh)?
+                    == gui::GuiExit::RestartAfterUpdate
+                {
+                    update::relaunch(&update::install_kind())?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }
 
-fn load_or_empty_snapshot(opts: &RunOptions, refresh_seconds: u64) -> Result<QuotaSnapshot> {
+fn load_or_probe_snapshot(opts: &RunOptions, cfg: &Config) -> Result<QuotaSnapshot> {
     let now = Utc::now();
-    if !opts.refresh {
-        let cache_path = cache::default_cache_path()?;
-        if let Some(cached) = cache::load(&cache_path)?
-            && cache::is_fresh(&cached, now, refresh_seconds)
-        {
-            return Ok(cached);
-        }
+    let cache_path = cache::default_cache_path()?;
+    if !opts.refresh
+        && let Some(cached) = cache::load(&cache_path)?
+        && cache::is_fresh(&cached, now, cfg.refresh_seconds)
+        && cached.covers_providers(&cfg.enabled_providers)
+    {
+        return Ok(cached.filtered(&cfg.enabled_providers));
     }
 
-    Ok(QuotaSnapshot {
-        generated_at: now,
-        reports: Vec::new(),
-    })
+    let snapshot = providers::probe_all(
+        &cfg.enabled_providers,
+        Duration::from_secs(cfg.timeout_seconds),
+    )?;
+    if let Err(err) = cache::save(&cache_path, &snapshot) {
+        eprintln!("warning: failed to save cache: {err:#}");
+    }
+    Ok(snapshot)
 }

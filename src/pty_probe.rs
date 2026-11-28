@@ -1,0 +1,384 @@
+//! PTY-based CLI probing with virtual terminal rendering.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+const PTY_ROWS: u16 = 40;
+const PTY_COLS: u16 = 120;
+const INITIAL_WAIT_CAP: Duration = Duration::from_secs(5);
+const READY_SETTLE_DELAY: Duration = Duration::from_millis(300);
+const COMPLETE_DRAIN_DELAY: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const EXIT_SEQUENCE_GAP: Duration = Duration::from_millis(100);
+
+/// Returns the sandbox working directory (`$XDG_CACHE_HOME/hmtl/sandbox`
+/// or `$HOME/.cache/hmtl/sandbox`), creating it if needed.
+///
+/// # Errors
+///
+/// Returns an error if neither `XDG_CACHE_HOME` nor `HOME` is set, or if
+/// creating the directory fails.
+pub fn sandbox_dir() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_CACHE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .context("neither XDG_CACHE_HOME nor HOME is set")?;
+            PathBuf::from(home).join(".cache")
+        }
+    };
+    let dir = base.join("hmtl").join("sandbox");
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("creating sandbox directory {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Command specification for probing an interactive CLI in a PTY.
+#[derive(Debug, Clone)]
+pub struct PtyCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env_remove: Vec<String>,
+    pub env_set: Vec<(String, String)>,
+    pub trigger_command: String,
+    pub exit_sequences: Vec<String>,
+    pub settle_delay: Duration,
+    pub ready_markers: Vec<String>,
+    pub auto_confirm: Option<(String, String)>,
+}
+
+/// Captured terminal screen lines and timeout status from [`run_pty_probe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyProbeResult {
+    pub screen_lines: Vec<String>,
+    pub timed_out: bool,
+}
+
+/// Extracts the rendered grid rows from a `vt100::Screen`, trimming trailing whitespace.
+#[must_use]
+pub fn extract_screen_lines(screen: &vt100::Screen) -> Vec<String> {
+    let (_, cols) = screen.size();
+    screen
+        .rows(0, cols)
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+/// Spawns `cmd` in a `120x40` PTY, sends `trigger_command`, and polls until
+/// `is_complete` returns `true` or `timeout` expires.
+///
+/// # Errors
+///
+/// Returns an error if opening the PTY, spawning the child process, or writing
+/// the trigger command fails.
+pub fn run_pty_probe(
+    cmd: &PtyCommand,
+    cwd: &Path,
+    timeout: Duration,
+    is_complete: impl Fn(&[String]) -> bool,
+) -> Result<PtyProbeResult> {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: PTY_ROWS,
+            cols: PTY_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("opening PTY")?;
+
+    let mut builder = CommandBuilder::new(&cmd.program);
+    builder.args(&cmd.args);
+    builder.cwd(cwd);
+    builder.env("TERM", "xterm-256color");
+    for key in &cmd.env_remove {
+        builder.env_remove(key);
+    }
+    for (key, value) in &cmd.env_set {
+        builder.env(key, value);
+    }
+
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .with_context(|| format!("spawning {} in PTY", cmd.program.display()))?;
+    drop(pair.slave);
+
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .context("cloning PTY reader")?;
+    let mut writer = pair.master.take_writer().context("taking PTY writer")?;
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader_handle = thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut parser = vt100::Parser::new(PTY_ROWS, PTY_COLS, 0);
+    let overall_deadline = Instant::now() + timeout;
+    let initial_deadline = (Instant::now() + INITIAL_WAIT_CAP).min(overall_deadline);
+
+    let mut first_output_at: Option<Instant> = None;
+    let mut ready_seen_at: Option<Instant> = None;
+    let mut initial_complete_at: Option<Instant> = None;
+    let mut auto_confirmed = false;
+    let mut finished_early = false;
+    let mut eof = false;
+
+    while initial_complete_at.is_some() || Instant::now() < initial_deadline {
+        let loop_deadline = match initial_complete_at {
+            Some(done_at) => (done_at + READY_SETTLE_DELAY).min(overall_deadline),
+            None => initial_deadline,
+        };
+        let step = remaining_step(loop_deadline, POLL_INTERVAL);
+        match drain_or_wait(&rx, &mut parser, step) {
+            DrainStatus::Data => {
+                let now = Instant::now();
+                if first_output_at.is_none() {
+                    first_output_at = Some(now);
+                }
+            }
+            DrainStatus::Timeout => {}
+            DrainStatus::Disconnected => {
+                eof = true;
+                finished_early = initial_complete_at.is_some();
+                break;
+            }
+        }
+
+        let now = Instant::now();
+        let lines = extract_screen_lines(parser.screen());
+
+        if !auto_confirmed
+            && let Some((marker, response)) = &cmd.auto_confirm
+            && has_case_insensitive_marker(&lines, marker)
+        {
+            let _ = writer.write_all(response.as_bytes());
+            let _ = writer.flush();
+            auto_confirmed = true;
+            ready_seen_at = None;
+        }
+
+        if initial_complete_at.is_none() && is_complete(&lines) {
+            initial_complete_at = Some(now);
+        }
+
+        if let Some(done_at) = initial_complete_at {
+            if now.duration_since(done_at) >= READY_SETTLE_DELAY || now >= overall_deadline {
+                finished_early = true;
+                break;
+            }
+            continue;
+        }
+
+        if !cmd.ready_markers.is_empty() {
+            if has_ready_marker(&lines, &cmd.ready_markers) {
+                let seen_at = *ready_seen_at.get_or_insert(now);
+                if now.duration_since(seen_at) >= READY_SETTLE_DELAY {
+                    break;
+                }
+            }
+        } else if let Some(first_at) = first_output_at
+            && now.duration_since(first_at) >= cmd.settle_delay
+        {
+            break;
+        }
+    }
+
+    if !eof && !finished_early && !cmd.trigger_command.is_empty() {
+        let _ = writer.write_all(cmd.trigger_command.as_bytes());
+        let _ = writer.flush();
+    }
+
+    let mut complete_at: Option<Instant> = None;
+    let mut timed_out = false;
+    let mut screen_lines = extract_screen_lines(parser.screen());
+
+    if !eof && !finished_early {
+        loop {
+            let now = Instant::now();
+            if let Some(done_at) = complete_at {
+                if now.duration_since(done_at) >= COMPLETE_DRAIN_DELAY || now >= overall_deadline {
+                    break;
+                }
+            } else if now >= overall_deadline {
+                timed_out = true;
+                break;
+            }
+
+            let target = match complete_at {
+                Some(done_at) => (done_at + COMPLETE_DRAIN_DELAY).min(overall_deadline),
+                None => overall_deadline,
+            };
+            let step = remaining_step(target, POLL_INTERVAL);
+
+            match drain_or_wait(&rx, &mut parser, step) {
+                DrainStatus::Data | DrainStatus::Timeout => {
+                    screen_lines = extract_screen_lines(parser.screen());
+                    if complete_at.is_none() && is_complete(&screen_lines) {
+                        complete_at = Some(Instant::now());
+                    }
+                }
+                DrainStatus::Disconnected => {
+                    screen_lines = extract_screen_lines(parser.screen());
+                    break;
+                }
+            }
+        }
+    }
+
+    if matches!(child.try_wait(), Ok(None)) {
+        for seq in &cmd.exit_sequences {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            if writer.write_all(seq.as_bytes()).is_err() {
+                break;
+            }
+            let _ = writer.flush();
+            thread::sleep(EXIT_SEQUENCE_GAP);
+        }
+    }
+
+    drop(writer);
+    drop(pair.master);
+
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    Ok(PtyProbeResult {
+        screen_lines,
+        timed_out,
+    })
+}
+
+enum DrainStatus {
+    Data,
+    Timeout,
+    Disconnected,
+}
+
+fn drain_or_wait(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    parser: &mut vt100::Parser,
+    wait: Duration,
+) -> DrainStatus {
+    match rx.recv_timeout(wait) {
+        Ok(chunk) => {
+            parser.process(&chunk);
+        }
+        Err(RecvTimeoutError::Timeout) => return DrainStatus::Timeout,
+        Err(RecvTimeoutError::Disconnected) => return DrainStatus::Disconnected,
+    }
+
+    loop {
+        match rx.try_recv() {
+            Ok(chunk) => {
+                parser.process(&chunk);
+            }
+            Err(mpsc::TryRecvError::Empty) => return DrainStatus::Data,
+            Err(mpsc::TryRecvError::Disconnected) => return DrainStatus::Disconnected,
+        }
+    }
+}
+
+fn remaining_step(deadline: Instant, max_step: Duration) -> Duration {
+    let now = Instant::now();
+    if deadline <= now {
+        Duration::from_millis(1)
+    } else {
+        (deadline - now).min(max_step)
+    }
+}
+
+fn has_ready_marker(lines: &[String], markers: &[String]) -> bool {
+    lines.iter().any(|line| {
+        markers
+            .iter()
+            .any(|marker| !marker.is_empty() && line.contains(marker.as_str()))
+    })
+}
+
+fn has_case_insensitive_marker(lines: &[String], marker: &str) -> bool {
+    if marker.is_empty() {
+        return false;
+    }
+    let needle = marker.to_ascii_lowercase();
+    lines
+        .iter()
+        .any(|line| line.to_ascii_lowercase().contains(&needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_screen_lines_strips_ansi_and_trailing_spaces() {
+        let mut parser = vt100::Parser::new(PTY_ROWS, PTY_COLS, 0);
+        parser.process(b"\x1b[1;32mCurrent session\x1b[0m   \r\n42% used   \r\n");
+
+        let lines = extract_screen_lines(parser.screen());
+        assert_eq!(lines.len(), usize::from(PTY_ROWS));
+        assert_eq!(lines[0], "Current session");
+        assert_eq!(lines[1], "42% used");
+        assert_eq!(lines[2], "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_probe_smoke_test_with_shell() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let cmd = PtyCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".to_owned(),
+                "printf 'ready> '; read line; printf 'used 42%%\\n'; exit 0".to_owned(),
+            ],
+            env_remove: Vec::new(),
+            env_set: Vec::new(),
+            trigger_command: "go\r".to_owned(),
+            exit_sequences: vec!["\x03".to_owned(), "\x04".to_owned()],
+            settle_delay: Duration::from_millis(100),
+            ready_markers: vec!["ready>".to_owned()],
+            auto_confirm: None,
+        };
+
+        let result = run_pty_probe(&cmd, temp.path(), Duration::from_secs(5), |lines| {
+            lines.iter().any(|line| line.contains("used 42%"))
+        })
+        .expect("pty probe should succeed");
+
+        assert!(!result.timed_out, "probe should not time out");
+        assert!(
+            result
+                .screen_lines
+                .iter()
+                .any(|line| line.contains("used 42%")),
+            "expected 'used 42%' in screen lines: {:?}",
+            result.screen_lines
+        );
+    }
+}

@@ -31,6 +31,14 @@ pub enum Theme {
     System,
 }
 
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
+fn default_check_updates() -> bool {
+    true
+}
+
 /// Application configuration persisted as TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +48,10 @@ pub struct Config {
     pub enabled_providers: Vec<ProviderId>,
     pub theme: Theme,
     pub compact_mode: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -50,6 +62,8 @@ impl Default for Config {
             enabled_providers: ProviderId::ALL.to_vec(),
             theme: Theme::System,
             compact_mode: false,
+            minimize_to_tray: true,
+            check_updates: true,
         }
     }
 }
@@ -103,13 +117,6 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error if serialization, directory creation, or atomic write fails.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by Phase 3 settings persistence and unit tests"
-        )
-    )]
     pub fn save(&self, path: &Path) -> Result<()> {
         let serialized = toml::to_string_pretty(self).context("serializing config to TOML")?;
         atomic_write(path, serialized.as_bytes())
@@ -123,10 +130,6 @@ impl Config {
 ///
 /// Returns an error if parent directory creation, temp file creation, writing,
 /// syncing, or renaming fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Config::save and cache::save")
-)]
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -191,6 +194,8 @@ mod tests {
         assert_eq!(cfg.enabled_providers, ProviderId::ALL);
         assert_eq!(cfg.theme, Theme::Dark);
         assert!(cfg.compact_mode);
+        assert!(cfg.minimize_to_tray);
+        assert!(cfg.check_updates);
     }
 
     #[test]
@@ -214,6 +219,8 @@ mod tests {
             enabled_providers: vec![ProviderId::Claude, ProviderId::Codex],
             theme: Theme::Light,
             compact_mode: true,
+            minimize_to_tray: false,
+            check_updates: false,
         };
 
         cfg.save(&path).expect("save should succeed");

@@ -97,10 +97,6 @@ pub struct QuotaWindow {
 
 impl QuotaWindow {
     /// Constructs a [`QuotaWindow`] from a used percentage, clamping to `0.0..=100.0`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Phase 2 provider parsers and unit tests")
-    )]
     #[must_use]
     pub fn from_used(
         label: impl Into<String>,
@@ -120,10 +116,6 @@ impl QuotaWindow {
     }
 
     /// Constructs a [`QuotaWindow`] from a remaining percentage, clamping to `0.0..=100.0`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Phase 2 provider parsers and unit tests")
-    )]
     #[must_use]
     pub fn from_remaining(
         label: impl Into<String>,
@@ -143,10 +135,6 @@ impl QuotaWindow {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by QuotaWindow constructors")
-)]
 fn clamp_pct(value: f32) -> f32 {
     if value.is_nan() {
         0.0
@@ -167,10 +155,6 @@ pub struct QuotaReport {
 
 impl QuotaReport {
     /// Returns the highest used percentage across all windows, or `None` if empty.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Phase 2/3 summary views and unit tests")
-    )]
     #[must_use]
     pub fn max_used_pct(&self) -> Option<f32> {
         self.windows.iter().map(|w| w.used_pct).reduce(f32::max)
@@ -182,6 +166,30 @@ impl QuotaReport {
 pub struct QuotaSnapshot {
     pub generated_at: DateTime<Utc>,
     pub reports: Vec<QuotaReport>,
+}
+
+impl QuotaSnapshot {
+    /// Returns a copy of this snapshot containing only reports for `enabled` providers.
+    #[must_use]
+    pub fn filtered(&self, enabled: &[ProviderId]) -> Self {
+        Self {
+            generated_at: self.generated_at,
+            reports: self
+                .reports
+                .iter()
+                .filter(|r| enabled.contains(&r.provider))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Returns `true` if every provider in `enabled` has a report in this snapshot.
+    #[must_use]
+    pub fn covers_providers(&self, enabled: &[ProviderId]) -> bool {
+        enabled
+            .iter()
+            .all(|p| self.reports.iter().any(|r| r.provider == *p))
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +288,41 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let decoded: QuotaSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn snapshot_filtered_and_covers_providers() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+        let make_report = |provider: ProviderId| QuotaReport {
+            provider,
+            installed: true,
+            windows: Vec::new(),
+            fetched_at: now,
+            error: None,
+        };
+        let snapshot = QuotaSnapshot {
+            generated_at: now,
+            reports: vec![
+                make_report(ProviderId::Claude),
+                make_report(ProviderId::Codex),
+                make_report(ProviderId::Gemini),
+            ],
+        };
+
+        let subset = snapshot.filtered(&[ProviderId::Claude, ProviderId::Gemini]);
+        assert_eq!(subset.generated_at, now);
+        assert_eq!(subset.reports.len(), 2);
+        assert_eq!(subset.reports[0].provider, ProviderId::Claude);
+        assert_eq!(subset.reports[1].provider, ProviderId::Gemini);
+
+        let empty = snapshot.filtered(&[]);
+        assert!(empty.reports.is_empty());
+
+        let all = snapshot.filtered(&[ProviderId::Claude, ProviderId::Codex, ProviderId::Gemini]);
+        assert_eq!(all.reports.len(), 3);
+
+        assert!(snapshot.covers_providers(&[]));
+        assert!(snapshot.covers_providers(&[ProviderId::Claude, ProviderId::Gemini]));
+        assert!(!snapshot.covers_providers(&[ProviderId::Claude, ProviderId::Agy]));
     }
 }
