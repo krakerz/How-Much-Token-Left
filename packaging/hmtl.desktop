@@ -6,5 +6,5 @@ Comment=Monitor remaining quota for CLI coding agents
 Exec=hmtl
 Icon=hmtl
 Terminal=false
-Categories=Utility;Development;Monitor;
+Categories=System;Monitor;
 StartupWMClass=hmtl

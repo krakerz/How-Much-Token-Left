@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.krakerz.hmtl</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>How Much Token Left</name>
+  <summary>Monitor remaining quota for CLI coding agents</summary>
+  <developer id="io.github.krakerz">
+    <name>krakerz</name>
+  </developer>
+  <description>
+    <p>
+      Desktop GUI, Linux system tray, and CLI quota monitor for CLI coding agents
+      with zero API keys and automatic ephemeral session cleanup.
+    </p>
+  </description>
+  <launchable type="desktop-id">hmtl.desktop</launchable>
+  <content_rating type="oars-1.1" />
+  <url type="homepage">https://github.com/krakerz/How-Much-Token-Left</url>
+</component>

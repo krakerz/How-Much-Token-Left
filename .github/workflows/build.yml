@@ -22,7 +22,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -77,12 +77,15 @@ jobs:
         if: steps.gate.outputs.released == 'false'
         run: |
           version="${{ steps.version.outputs.version }}"
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/metainfo
           install -m 755 target/release/hmtl AppDir/usr/bin/hmtl
           install -m 644 packaging/hmtl.desktop AppDir/hmtl.desktop
           install -m 644 packaging/hmtl.desktop AppDir/usr/share/applications/hmtl.desktop
           install -m 644 packaging/hmtl.svg AppDir/hmtl.svg
           install -m 644 packaging/hmtl.svg AppDir/usr/share/icons/hicolor/scalable/apps/hmtl.svg
+          install -m 644 packaging/hmtl.png AppDir/hmtl.png
+          install -m 644 packaging/hmtl.png AppDir/usr/share/icons/hicolor/256x256/apps/hmtl.png
+          install -m 644 packaging/hmtl.appdata.xml AppDir/usr/share/metainfo/hmtl.appdata.xml
           ln -sf usr/bin/hmtl AppDir/AppRun
           curl -fsSL -o appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
