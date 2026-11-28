@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-11-28
+
+### Fixed
+- AppImage `.DirIcon` 256x256 PNG icon, AppStream metadata, and desktop entry categories
+
 ## [0.1.0] — 2026-11-27
 
 ### Added
