@@ -53,10 +53,6 @@ pub fn load(path: &Path) -> Result<Option<QuotaSnapshot>> {
 /// # Errors
 ///
 /// Returns an error if JSON serialization or atomic write fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Phase 2 refresh flow and unit tests")
-)]
 #[must_use = "handle the save Result"]
 pub fn save(path: &Path, snapshot: &QuotaSnapshot) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(snapshot).context("serializing snapshot cache")?;

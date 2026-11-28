@@ -20,6 +20,7 @@ pub enum RunMode {
 pub struct RunOptions {
     pub mode: RunMode,
     pub refresh: bool,
+    pub start_in_tray: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -96,6 +97,7 @@ where
             "--cli" => select_mode(&mut selected_mode, RunMode::Cli, "--cli")?,
             "--json" => select_mode(&mut selected_mode, RunMode::Json, "--json")?,
             "--waybar" => select_mode(&mut selected_mode, RunMode::Waybar, "--waybar")?,
+            "--tray" => options.start_in_tray = true,
             "--refresh" => options.refresh = true,
             "--config" => {
                 let value = iter.next().ok_or(CliError::MissingConfigValue)?;
@@ -120,7 +122,13 @@ where
         }
     }
 
-    if let Some((mode, _)) = selected_mode {
+    if let Some((mode, flag)) = selected_mode {
+        if options.start_in_tray && mode != RunMode::Gui {
+            return Err(CliError::ConflictingModes {
+                first: "--tray",
+                second: flag,
+            });
+        }
         options.mode = mode;
     }
 
@@ -155,6 +163,7 @@ USAGE:
 
 OPTIONS:
     --gui               Launch the desktop GUI (default)
+    --tray              Start minimized to the system tray (GUI mode)
     --cli               Print an aligned quota table to stdout
     --json              Print the quota snapshot as pretty JSON
     --waybar            Print single-line Waybar custom module JSON
@@ -183,6 +192,7 @@ mod tests {
             CliAction::Run(RunOptions {
                 mode: RunMode::Gui,
                 refresh: false,
+                start_in_tray: false,
                 config_path: None,
             })
         );
@@ -195,6 +205,7 @@ mod tests {
         assert_eq!(parse_args(["-v"]).unwrap(), CliAction::Version);
         assert_eq!(parse_args(["--version"]).unwrap(), CliAction::Version);
         assert!(help_text().contains("USAGE:"));
+        assert!(help_text().contains("--tray"));
         assert!(version_text().starts_with("hmtl "));
     }
 
@@ -207,6 +218,7 @@ mod tests {
             CliAction::Run(RunOptions {
                 mode: RunMode::Cli,
                 refresh: true,
+                start_in_tray: false,
                 config_path: Some(PathBuf::from("/tmp/custom.toml")),
             })
         );
@@ -217,6 +229,7 @@ mod tests {
             CliAction::Run(RunOptions {
                 mode: RunMode::Json,
                 refresh: false,
+                start_in_tray: false,
                 config_path: Some(PathBuf::from("/tmp/eq.toml")),
             })
         );
@@ -227,6 +240,18 @@ mod tests {
             CliAction::Run(RunOptions {
                 mode: RunMode::Waybar,
                 refresh: false,
+                start_in_tray: false,
+                config_path: None,
+            })
+        );
+
+        let tray = parse_args(["--tray", "--refresh"]).expect("tray flag");
+        assert_eq!(
+            tray,
+            CliAction::Run(RunOptions {
+                mode: RunMode::Gui,
+                refresh: true,
+                start_in_tray: true,
                 config_path: None,
             })
         );
@@ -240,6 +265,15 @@ mod tests {
             CliError::ConflictingModes {
                 first: "--cli",
                 second: "--json",
+            }
+        );
+
+        let tray_err = parse_args(["--tray", "--cli"]).expect_err("tray+cli should fail");
+        assert_eq!(
+            tray_err,
+            CliError::ConflictingModes {
+                first: "--tray",
+                second: "--cli",
             }
         );
     }
@@ -297,6 +331,7 @@ mod tests {
             CliAction::Run(RunOptions {
                 mode: RunMode::Gui,
                 refresh: false,
+                start_in_tray: false,
                 config_path: Some(PathBuf::from(raw_path)),
             })
         );

@@ -1,0 +1,543 @@
+//! System tray integration (`StatusNotifierItem` via `ksni` on Linux).
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Result;
+
+use crate::cache;
+use crate::config::{Config, MIN_REFRESH_SECONDS, MIN_TIMEOUT_SECONDS};
+use crate::icons::TrayStatus;
+use crate::model::QuotaSnapshot;
+use crate::providers;
+
+/// Commands sent from the system tray menu or click action to the tray host loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    ToggleWindow,
+    #[expect(dead_code, reason = "reserved for explicit show-window tray action")]
+    ShowWindow,
+    RefreshNow,
+    Quit,
+}
+
+/// Computes the aggregate [`TrayStatus`] from a [`QuotaSnapshot`].
+#[must_use]
+pub fn tray_status(snapshot: &QuotaSnapshot) -> TrayStatus {
+    let mut max_used: Option<f32> = None;
+    for report in &snapshot.reports {
+        for win in &report.windows {
+            max_used = Some(max_used.map_or(win.used_pct, |cur| cur.max(win.used_pct)));
+        }
+    }
+
+    match max_used {
+        Some(pct) if pct >= 80.0 => TrayStatus::Critical,
+        Some(pct) if pct >= 50.0 => TrayStatus::Warning,
+        Some(_) => TrayStatus::Ok,
+        None => TrayStatus::Idle,
+    }
+}
+
+/// Formats per-provider summary lines for the tray tooltip and info menu items.
+#[must_use]
+pub fn tray_summary_lines(snapshot: &QuotaSnapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    for report in &snapshot.reports {
+        if !report.installed {
+            continue;
+        }
+        let name = report.provider.display_name();
+        if !report.windows.is_empty() {
+            let windows: Vec<String> = report
+                .windows
+                .iter()
+                .map(|w| format!("{} {:.0}% used", w.label, w.used_pct))
+                .collect();
+            lines.push(format!("{name}: {}", windows.join(" · ")));
+        } else if let Some(err) = &report.error {
+            lines.push(format!("{name}: error ({err})"));
+        } else {
+            lines.push(format!("{name}: no quota data"));
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push("No quota data yet".to_owned());
+    }
+    lines
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::sync::{Arc, mpsc};
+
+    use ksni::blocking::TrayMethods;
+
+    use super::{TrayCommand, tray_status, tray_summary_lines};
+    use crate::icons;
+    use crate::model::QuotaSnapshot;
+
+    struct HmtlTray {
+        snapshot: QuotaSnapshot,
+        tx: mpsc::Sender<TrayCommand>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl ksni::Tray for HmtlTray {
+        fn id(&self) -> String {
+            "hmtl".to_owned()
+        }
+
+        fn title(&self) -> String {
+            "How Much Token Left".to_owned()
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            let status = tray_status(&self.snapshot);
+            icons::tray_icon_pixmaps(status)
+                .into_iter()
+                .map(|(width, height, data)| ksni::Icon {
+                    width,
+                    height,
+                    data,
+                })
+                .collect()
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: "How Much Token Left".to_owned(),
+                description: tray_summary_lines(&self.snapshot).join("\n"),
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            let _ = self.tx.send(TrayCommand::ToggleWindow);
+            (self.repaint)();
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::*;
+
+            let mut items: Vec<ksni::MenuItem<Self>> = tray_summary_lines(&self.snapshot)
+                .into_iter()
+                .map(|label| {
+                    StandardItem {
+                        label,
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+
+            items.push(ksni::MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: "Show / Hide Window".to_owned(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.tx.send(TrayCommand::ToggleWindow);
+                        (this.repaint)();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Refresh Now".to_owned(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.tx.send(TrayCommand::RefreshNow);
+                        (this.repaint)();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Quit".to_owned(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.tx.send(TrayCommand::Quit);
+                        (this.repaint)();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items
+        }
+    }
+
+    /// Handle to the running system tray service.
+    pub struct TrayHandle {
+        inner: ksni::blocking::Handle<HmtlTray>,
+    }
+
+    impl TrayHandle {
+        /// Updates the tray tooltip, icon, and menu with a fresh [`QuotaSnapshot`].
+        pub fn update(&self, snapshot: QuotaSnapshot) {
+            let _ = self.inner.update(|tray| {
+                tray.snapshot = snapshot;
+            });
+        }
+    }
+
+    pub fn spawn_tray(
+        snapshot: QuotaSnapshot,
+        tx: mpsc::Sender<TrayCommand>,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Option<TrayHandle> {
+        let tray = HmtlTray {
+            snapshot,
+            tx,
+            repaint: Arc::new(repaint),
+        };
+        match tray.spawn() {
+            Ok(inner) => Some(TrayHandle { inner }),
+            Err(err) => {
+                eprintln!("warning: system tray unavailable: {err}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use std::sync::mpsc;
+
+    use super::TrayCommand;
+    use crate::model::QuotaSnapshot;
+
+    /// No-op system tray handle on platforms without `StatusNotifierItem`.
+    pub struct TrayHandle;
+
+    impl TrayHandle {
+        /// Updates the tray state (no-op on this platform).
+        pub fn update(&self, _snapshot: QuotaSnapshot) {}
+    }
+
+    pub fn spawn_tray(
+        _snapshot: QuotaSnapshot,
+        _tx: mpsc::Sender<TrayCommand>,
+        _repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Option<TrayHandle> {
+        None
+    }
+}
+
+pub use platform::TrayHandle;
+
+/// Spawns the system tray icon if supported and available in the current session.
+pub fn spawn_tray(
+    snapshot: QuotaSnapshot,
+    tx: mpsc::Sender<TrayCommand>,
+    repaint: impl Fn() + Send + Sync + 'static,
+) -> Option<TrayHandle> {
+    platform::spawn_tray(snapshot, tx, repaint)
+}
+
+/// Runs the Wayland-native system tray host and manages the child GUI window process.
+///
+/// Returns `Ok(true)` if the tray host ran to completion, or `Ok(false)` if the system
+/// tray is unavailable and the caller should fall back to running the GUI directly.
+///
+/// # Errors
+///
+/// Returns an error if spawning or polling the child GUI process fails unexpectedly.
+pub fn run_tray_host(
+    mut cfg: Config,
+    config_path: PathBuf,
+    custom_config_path: Option<PathBuf>,
+    initial_snapshot: QuotaSnapshot,
+    start_in_tray: bool,
+    trigger_initial_refresh: bool,
+) -> Result<bool> {
+    let (tray_tx, tray_rx) = mpsc::channel();
+    let Some(tray) = spawn_tray(
+        initial_snapshot.filtered(&cfg.enabled_providers),
+        tray_tx,
+        || {},
+    ) else {
+        return Ok(false);
+    };
+
+    let mut snapshot = initial_snapshot;
+    let mut child: Option<Child> = None;
+    let mut pending_initial_refresh = trigger_initial_refresh;
+    let cache_path = cache::default_cache_path().ok();
+    let mut last_config_mtime = file_mtime(&config_path);
+    let mut last_cache_mtime = cache_path.as_deref().and_then(file_mtime);
+    let mut refresh_rx: Option<mpsc::Receiver<Result<QuotaSnapshot>>> = None;
+    let mut next_refresh_at =
+        Instant::now() + Duration::from_secs(cfg.refresh_seconds.max(MIN_REFRESH_SECONDS));
+
+    if !start_in_tray {
+        let refresh = std::mem::take(&mut pending_initial_refresh);
+        child = Some(spawn_gui_child(custom_config_path.as_deref(), refresh)?);
+    } else if pending_initial_refresh {
+        pending_initial_refresh = false;
+        refresh_rx = Some(spawn_refresh(&cfg));
+    }
+
+    loop {
+        match tray_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(TrayCommand::ToggleWindow) => {
+                if child.is_some() {
+                    terminate_child(&mut child);
+                } else {
+                    let refresh = std::mem::take(&mut pending_initial_refresh);
+                    match spawn_gui_child(custom_config_path.as_deref(), refresh) {
+                        Ok(proc) => child = Some(proc),
+                        Err(err) => eprintln!("warning: failed to launch GUI window: {err:#}"),
+                    }
+                }
+            }
+            Ok(TrayCommand::ShowWindow) => {
+                if child.is_none() {
+                    let refresh = std::mem::take(&mut pending_initial_refresh);
+                    match spawn_gui_child(custom_config_path.as_deref(), refresh) {
+                        Ok(proc) => child = Some(proc),
+                        Err(err) => eprintln!("warning: failed to launch GUI window: {err:#}"),
+                    }
+                }
+            }
+            Ok(TrayCommand::RefreshNow) => {
+                if refresh_rx.is_none() {
+                    refresh_rx = Some(spawn_refresh(&cfg));
+                }
+            }
+            Ok(TrayCommand::Quit) => {
+                terminate_child(&mut child);
+                drop(tray);
+                return Ok(true);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                terminate_child(&mut child);
+                return Ok(true);
+            }
+        }
+
+        if let Some(proc) = child.as_mut() {
+            match proc.try_wait() {
+                Ok(Some(status)) => {
+                    child = None;
+                    if status.code() == Some(i32::from(crate::gui::EXIT_QUIT_ALL)) {
+                        drop(tray);
+                        return Ok(true);
+                    }
+                    if let Ok(new_cfg) = Config::load(&config_path) {
+                        cfg = new_cfg;
+                        last_config_mtime = file_mtime(&config_path);
+                        tray.update(snapshot.filtered(&cfg.enabled_providers));
+                    }
+                    if !cfg.minimize_to_tray {
+                        drop(tray);
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("warning: failed to poll GUI child: {err:#}");
+                    child = None;
+                }
+            }
+        }
+
+        let mut tray_dirty = false;
+        let current_config_mtime = file_mtime(&config_path);
+        if current_config_mtime.is_some() && current_config_mtime != last_config_mtime {
+            last_config_mtime = current_config_mtime;
+            if let Ok(new_cfg) = Config::load(&config_path) {
+                cfg = new_cfg;
+                next_refresh_at = Instant::now()
+                    + Duration::from_secs(cfg.refresh_seconds.max(MIN_REFRESH_SECONDS));
+                tray_dirty = true;
+            }
+        }
+
+        if let Some(path) = &cache_path {
+            let current_cache_mtime = file_mtime(path);
+            if current_cache_mtime.is_some() && current_cache_mtime != last_cache_mtime {
+                last_cache_mtime = current_cache_mtime;
+                if let Ok(Some(new_snap)) = cache::load(path) {
+                    snapshot = new_snap;
+                    tray_dirty = true;
+                }
+            }
+        }
+
+        if tray_dirty {
+            tray.update(snapshot.filtered(&cfg.enabled_providers));
+        }
+
+        if let Some(rx) = &refresh_rx {
+            match rx.try_recv() {
+                Ok(Ok(new_snap)) => {
+                    refresh_rx = None;
+                    snapshot = new_snap;
+                    last_cache_mtime = cache_path.as_deref().and_then(file_mtime);
+                    tray.update(snapshot.filtered(&cfg.enabled_providers));
+                    next_refresh_at = Instant::now()
+                        + Duration::from_secs(cfg.refresh_seconds.max(MIN_REFRESH_SECONDS));
+                }
+                Ok(Err(err)) => {
+                    refresh_rx = None;
+                    eprintln!("warning: tray background refresh failed: {err:#}");
+                    next_refresh_at = Instant::now()
+                        + Duration::from_secs(cfg.refresh_seconds.max(MIN_REFRESH_SECONDS));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    refresh_rx = None;
+                    next_refresh_at = Instant::now()
+                        + Duration::from_secs(cfg.refresh_seconds.max(MIN_REFRESH_SECONDS));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if Instant::now() >= next_refresh_at && child.is_none() && refresh_rx.is_none() {
+            refresh_rx = Some(spawn_refresh(&cfg));
+        }
+    }
+}
+
+fn spawn_gui_child(custom_config_path: Option<&Path>, refresh: bool) -> Result<Child> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.env(crate::gui::GUI_CHILD_ENV, "1");
+    if let Some(path) = custom_config_path {
+        cmd.arg("--config").arg(path);
+    }
+    if refresh {
+        cmd.arg("--refresh");
+    }
+    Ok(cmd.spawn()?)
+}
+
+fn terminate_child(child: &mut Option<Child>) {
+    if let Some(mut proc) = child.take() {
+        let _ = proc.kill();
+        let _ = proc.wait();
+    }
+}
+
+fn spawn_refresh(cfg: &Config) -> mpsc::Receiver<Result<QuotaSnapshot>> {
+    let (tx, rx) = mpsc::channel();
+    let enabled = cfg.enabled_providers.clone();
+    let timeout = Duration::from_secs(cfg.timeout_seconds.max(MIN_TIMEOUT_SECONDS));
+    thread::spawn(move || {
+        let res = providers::probe_all(&enabled, timeout);
+        if let Ok(ref snap) = res
+            && let Ok(cache_path) = cache::default_cache_path()
+        {
+            let _ = cache::save(&cache_path, snap);
+        }
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ProviderId, QuotaReport, QuotaWindow};
+    use chrono::{TimeZone, Utc};
+
+    fn make_snapshot(reports: Vec<QuotaReport>) -> QuotaSnapshot {
+        QuotaSnapshot {
+            generated_at: Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap(),
+            reports,
+        }
+    }
+
+    #[test]
+    fn tray_status_thresholds() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let idle = make_snapshot(Vec::new());
+        assert_eq!(tray_status(&idle), TrayStatus::Idle);
+
+        let ok = make_snapshot(vec![QuotaReport {
+            provider: ProviderId::Claude,
+            installed: true,
+            windows: vec![QuotaWindow::from_used("5h", 49.9, None, None)],
+            fetched_at: now,
+            error: None,
+        }]);
+        assert_eq!(tray_status(&ok), TrayStatus::Ok);
+
+        let warn = make_snapshot(vec![QuotaReport {
+            provider: ProviderId::Claude,
+            installed: true,
+            windows: vec![QuotaWindow::from_used("5h", 50.0, None, None)],
+            fetched_at: now,
+            error: None,
+        }]);
+        assert_eq!(tray_status(&warn), TrayStatus::Warning);
+
+        let crit = make_snapshot(vec![QuotaReport {
+            provider: ProviderId::Claude,
+            installed: true,
+            windows: vec![
+                QuotaWindow::from_used("5h", 20.0, None, None),
+                QuotaWindow::from_used("wk", 80.0, None, None),
+            ],
+            fetched_at: now,
+            error: None,
+        }]);
+        assert_eq!(tray_status(&crit), TrayStatus::Critical);
+    }
+
+    #[test]
+    fn tray_summary_lines_formatting_and_empty_fallback() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+
+        let empty = make_snapshot(vec![QuotaReport {
+            provider: ProviderId::Gemini,
+            installed: false,
+            windows: Vec::new(),
+            fetched_at: now,
+            error: None,
+        }]);
+        assert_eq!(tray_summary_lines(&empty), vec!["No quota data yet"]);
+
+        let populated = make_snapshot(vec![
+            QuotaReport {
+                provider: ProviderId::Claude,
+                installed: true,
+                windows: vec![
+                    QuotaWindow::from_used("5h", 38.0, None, None),
+                    QuotaWindow::from_used("wk", 53.0, None, None),
+                ],
+                fetched_at: now,
+                error: None,
+            },
+            QuotaReport {
+                provider: ProviderId::Codex,
+                installed: true,
+                windows: Vec::new(),
+                fetched_at: now,
+                error: Some("timed out".to_owned()),
+            },
+        ]);
+        assert_eq!(
+            tray_summary_lines(&populated),
+            vec![
+                "Claude: 5h 38% used · wk 53% used",
+                "Codex: error (timed out)",
+            ]
+        );
+    }
+}
