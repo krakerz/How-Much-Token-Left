@@ -333,6 +333,11 @@ pub fn run_tray_host(
                         drop(tray);
                         return Ok(true);
                     }
+                    if status.code() == Some(i32::from(crate::gui::EXIT_RESTART_UPDATE)) {
+                        drop(tray);
+                        crate::update::relaunch(&crate::update::install_kind())?;
+                        return Ok(true);
+                    }
                     if let Ok(new_cfg) = Config::load(&config_path) {
                         cfg = new_cfg;
                         last_config_mtime = file_mtime(&config_path);

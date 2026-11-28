@@ -10,6 +10,7 @@ mod model;
 mod providers;
 mod pty_probe;
 mod tray;
+mod update;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -97,6 +98,9 @@ fn run(opts: RunOptions) -> Result<ExitCode> {
             if std::env::var_os(gui::GUI_CHILD_ENV).is_some() {
                 match gui::run_gui(cfg, config_path, initial_snapshot, trigger_initial_refresh)? {
                     gui::GuiExit::QuitAll => Ok(ExitCode::from(gui::EXIT_QUIT_ALL)),
+                    gui::GuiExit::RestartAfterUpdate => {
+                        Ok(ExitCode::from(gui::EXIT_RESTART_UPDATE))
+                    }
                     gui::GuiExit::CloseWindow => Ok(ExitCode::SUCCESS),
                 }
             } else if tray::run_tray_host(
@@ -109,7 +113,11 @@ fn run(opts: RunOptions) -> Result<ExitCode> {
             )? {
                 Ok(ExitCode::SUCCESS)
             } else {
-                gui::run_gui(cfg, config_path, initial_snapshot, trigger_initial_refresh)?;
+                if gui::run_gui(cfg, config_path, initial_snapshot, trigger_initial_refresh)?
+                    == gui::GuiExit::RestartAfterUpdate
+                {
+                    update::relaunch(&update::install_kind())?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
         }

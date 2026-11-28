@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -16,18 +16,26 @@ use crate::config::{Config, MIN_REFRESH_SECONDS, MIN_TIMEOUT_SECONDS, Theme};
 use crate::icons;
 use crate::model::{ProviderId, QuotaReport, QuotaSnapshot};
 use crate::providers;
+use crate::update::{self, InstallKind, Progress, UpdateInfo};
 
 /// Environment variable set when `hmtl` is launched as a child GUI window by the tray host.
 pub const GUI_CHILD_ENV: &str = "HMTL_GUI_CHILD";
 
 /// Exit code returned by the child GUI process when the user explicitly requests "Quit" (quit all).
 pub const EXIT_QUIT_ALL: u8 = 42;
+/// Exit code returned by the child GUI process when restarting after an in-app update.
+pub const EXIT_RESTART_UPDATE: u8 = 43;
+
+const EXIT_CODE_CLOSE: u8 = 0;
+const EXIT_CODE_QUIT_ALL: u8 = 1;
+const EXIT_CODE_RESTART_UPDATE: u8 = 2;
 
 /// Outcome of running the `eframe` GUI window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiExit {
     CloseWindow,
     QuitAll,
+    RestartAfterUpdate,
 }
 
 const COLOR_OK: Color32 = Color32::from_rgb(34, 197, 94);
@@ -46,8 +54,8 @@ pub fn run_gui(
     initial_snapshot: QuotaSnapshot,
     trigger_initial_refresh: bool,
 ) -> Result<GuiExit> {
-    let quit_all = Arc::new(AtomicBool::new(false));
-    let quit_all_app = Arc::clone(&quit_all);
+    let exit_reason = Arc::new(AtomicU8::new(EXIT_CODE_CLOSE));
+    let exit_reason_app = Arc::clone(&exit_reason);
 
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -67,17 +75,30 @@ pub fn run_gui(
                 config_path,
                 initial_snapshot,
                 trigger_initial_refresh,
-                quit_all_app,
+                exit_reason_app,
             )))
         }),
     )
     .map_err(|err| anyhow::anyhow!("running GUI: {err}"))?;
 
-    if quit_all.load(Ordering::Relaxed) {
-        Ok(GuiExit::QuitAll)
-    } else {
-        Ok(GuiExit::CloseWindow)
+    match exit_reason.load(Ordering::Relaxed) {
+        EXIT_CODE_QUIT_ALL => Ok(GuiExit::QuitAll),
+        EXIT_CODE_RESTART_UPDATE => Ok(GuiExit::RestartAfterUpdate),
+        _ => Ok(GuiExit::CloseWindow),
     }
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading {
+        info: UpdateInfo,
+        progress: Arc<Progress>,
+    },
+    ReadyToRestart(String),
+    Failed(String),
 }
 
 struct HmtlApp {
@@ -87,12 +108,18 @@ struct HmtlApp {
     refresh_rx: Option<mpsc::Receiver<Result<QuotaSnapshot>>>,
     next_refresh_at: Instant,
     show_settings: bool,
-    quit_all: Arc<AtomicBool>,
+    exit_reason: Arc<AtomicU8>,
     cache_path: Option<PathBuf>,
     last_cache_mtime: Option<SystemTime>,
     last_cache_check_at: Instant,
     last_error: Option<String>,
     status_notice: Option<String>,
+    install_kind: InstallKind,
+    update_state: UpdateState,
+    update_banner_dismissed: bool,
+    update_check_rx: Option<mpsc::Receiver<(bool, Result<Option<UpdateInfo>>)>>,
+    update_apply_rx: Option<mpsc::Receiver<Result<String>>>,
+    last_failed_info: Option<UpdateInfo>,
 }
 
 impl HmtlApp {
@@ -102,13 +129,15 @@ impl HmtlApp {
         config_path: PathBuf,
         initial_snapshot: QuotaSnapshot,
         trigger_initial_refresh: bool,
-        quit_all: Arc<AtomicBool>,
+        exit_reason: Arc<AtomicU8>,
     ) -> Self {
         apply_theme(&cc.egui_ctx, cfg.theme);
 
         let refresh_secs = cfg.refresh_seconds.max(MIN_REFRESH_SECONDS);
         let cache_path = cache::default_cache_path().ok();
         let last_cache_mtime = cache_path.as_deref().and_then(file_mtime);
+        let install_kind = update::install_kind();
+        let check_at_startup = cfg.check_updates && install_kind != InstallKind::Source;
         let mut app = Self {
             cfg,
             config_path,
@@ -116,16 +145,25 @@ impl HmtlApp {
             refresh_rx: None,
             next_refresh_at: Instant::now() + Duration::from_secs(refresh_secs),
             show_settings: false,
-            quit_all,
+            exit_reason,
             cache_path,
             last_cache_mtime,
             last_cache_check_at: Instant::now(),
             last_error: None,
             status_notice: None,
+            install_kind,
+            update_state: UpdateState::Idle,
+            update_banner_dismissed: false,
+            update_check_rx: None,
+            update_apply_rx: None,
+            last_failed_info: None,
         };
 
         if trigger_initial_refresh {
             app.start_refresh(&cc.egui_ctx);
+        }
+        if check_at_startup {
+            app.start_update_check(&cc.egui_ctx, true);
         }
 
         app
@@ -316,6 +354,76 @@ impl HmtlApp {
                 ui.checkbox(&mut self.cfg.minimize_to_tray, "Minimize to tray on close");
 
                 ui.add_space(6.0);
+                ui.label(RichText::new("Updates").strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Version {} ({})",
+                        update::current_version(),
+                        self.install_kind.describe()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.checkbox(&mut self.cfg.check_updates, "Check for updates at startup");
+                ui.add_enabled_ui(self.install_kind != InstallKind::Source, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let busy = matches!(
+                            self.update_state,
+                            UpdateState::Checking | UpdateState::Downloading { .. }
+                        );
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check now"))
+                            .clicked()
+                        {
+                            self.start_update_check(ctx, false);
+                        }
+                        match &self.update_state {
+                            UpdateState::Idle => {}
+                            UpdateState::Checking => {
+                                ui.label(RichText::new("Checking...").small().weak());
+                            }
+                            UpdateState::UpToDate => {
+                                ui.label(RichText::new("Up to date").small().weak());
+                            }
+                            UpdateState::Available(info) => {
+                                let info = info.clone();
+                                ui.label(
+                                    RichText::new(format!("v{} available", info.version)).small(),
+                                );
+                                if ui.button("Update").clicked() {
+                                    self.start_update_apply(ctx, info);
+                                }
+                            }
+                            UpdateState::Downloading { progress, .. } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Downloading... {}",
+                                        progress.format_progress()
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                            UpdateState::ReadyToRestart(version) => {
+                                ui.label(
+                                    RichText::new(format!("Updated to v{version}"))
+                                        .small()
+                                        .color(COLOR_OK),
+                                );
+                                if ui.button("Restart").clicked() {
+                                    self.exit_reason
+                                        .store(EXIT_CODE_RESTART_UPDATE, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                            UpdateState::Failed(err) => {
+                                ui.label(RichText::new(err).small().color(COLOR_CRIT));
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         self.cfg.refresh_seconds =
@@ -337,7 +445,8 @@ impl HmtlApp {
                         }
                     }
                     if ui.button("Quit").clicked() {
-                        self.quit_all.store(true, Ordering::Relaxed);
+                        self.exit_reason
+                            .store(EXIT_CODE_QUIT_ALL, Ordering::Relaxed);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     if let Some(notice) = &self.status_notice {
@@ -346,6 +455,210 @@ impl HmtlApp {
                 });
             });
         ui.add_space(8.0);
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.update_check_rx.is_some() || self.update_apply_rx.is_some() {
+            return;
+        }
+        if !silent {
+            self.update_state = UpdateState::Checking;
+        }
+        let (tx, rx) = mpsc::channel();
+        let kind = self.install_kind.clone();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = update::check(&kind);
+            let _ = tx.send((silent, res));
+            repaint_ctx.request_repaint();
+        });
+
+        self.update_check_rx = Some(rx);
+    }
+
+    fn start_update_apply(&mut self, ctx: &egui::Context, info: UpdateInfo) {
+        if self.update_apply_rx.is_some() {
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        self.update_state = UpdateState::Downloading {
+            info: info.clone(),
+            progress: Arc::clone(&progress),
+        };
+        self.update_banner_dismissed = false;
+        let (tx, rx) = mpsc::channel();
+        let kind = self.install_kind.clone();
+        let repaint_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = update::apply(&info, &kind, &progress).map(|()| info.version);
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+
+        self.update_apply_rx = Some(rx);
+    }
+
+    fn poll_update(&mut self) {
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok((_, Ok(Some(info)))) => {
+                    self.update_check_rx = None;
+                    self.last_failed_info = None;
+                    self.update_banner_dismissed = false;
+                    self.update_state = UpdateState::Available(info);
+                }
+                Ok((silent, Ok(None))) => {
+                    self.update_check_rx = None;
+                    if !silent {
+                        self.update_state = UpdateState::UpToDate;
+                    }
+                }
+                Ok((silent, Err(err))) => {
+                    self.update_check_rx = None;
+                    if !silent {
+                        self.last_failed_info = None;
+                        self.update_banner_dismissed = false;
+                        self.update_state = UpdateState::Failed(format!("{err:#}"));
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                    if matches!(self.update_state, UpdateState::Checking) {
+                        self.last_failed_info = None;
+                        self.update_banner_dismissed = false;
+                        self.update_state =
+                            UpdateState::Failed("update check worker terminated".to_owned());
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.update_apply_rx {
+            match rx.try_recv() {
+                Ok(Ok(version)) => {
+                    self.update_apply_rx = None;
+                    self.last_failed_info = None;
+                    self.update_banner_dismissed = false;
+                    self.update_state = UpdateState::ReadyToRestart(version);
+                }
+                Ok(Err(err)) => {
+                    self.update_apply_rx = None;
+                    self.last_failed_info = match &self.update_state {
+                        UpdateState::Downloading { info, .. } => Some(info.clone()),
+                        _ => None,
+                    };
+                    self.update_banner_dismissed = false;
+                    self.update_state = UpdateState::Failed(format!("{err:#}"));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_apply_rx = None;
+                    self.last_failed_info = match &self.update_state {
+                        UpdateState::Downloading { info, .. } => Some(info.clone()),
+                        _ => None,
+                    };
+                    self.update_banner_dismissed = false;
+                    self.update_state =
+                        UpdateState::Failed("update download worker terminated".to_owned());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn render_update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.update_banner_dismissed {
+            return;
+        }
+        let show = matches!(
+            self.update_state,
+            UpdateState::Available(_)
+                | UpdateState::Downloading { .. }
+                | UpdateState::ReadyToRestart(_)
+                | UpdateState::Failed(_)
+        );
+        if !show {
+            return;
+        }
+
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &self.update_state {
+                    UpdateState::Available(info) => {
+                        let info = info.clone();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Update v{} available", info.version)));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Dismiss").clicked() {
+                                        self.update_banner_dismissed = true;
+                                    }
+                                    if ui.button("Update").clicked() {
+                                        self.start_update_apply(ctx, info);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    UpdateState::Downloading { info, progress } => {
+                        ui.label(format!(
+                            "Updating to v{}... {}",
+                            info.version,
+                            progress.format_progress()
+                        ));
+                        let frac = progress.fraction().unwrap_or(0.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                    }
+                    UpdateState::ReadyToRestart(version) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Updated to v{version} — restart to apply"))
+                                    .color(COLOR_OK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Restart").clicked() {
+                                        self.exit_reason
+                                            .store(EXIT_CODE_RESTART_UPDATE, Ordering::Relaxed);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    UpdateState::Failed(err) => {
+                        let err_text = format!("Update failed: {err}");
+                        let retry_info = self.last_failed_info.clone();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(err_text).color(COLOR_CRIT));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Dismiss").clicked() {
+                                        self.update_banner_dismissed = true;
+                                    }
+                                    if ui.button("Retry").clicked() {
+                                        if let Some(info) = retry_info {
+                                            self.start_update_apply(ctx, info);
+                                        } else {
+                                            self.start_update_check(ctx, false);
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => {}
+                }
+            });
+        ui.add_space(6.0);
     }
 
     fn render_provider_card(&self, ui: &mut egui::Ui, report: &QuotaReport, now: DateTime<Utc>) {
@@ -418,14 +731,20 @@ impl HmtlApp {
 impl eframe::App for HmtlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
-            self.quit_all.store(true, Ordering::Relaxed);
+            self.exit_reason
+                .store(EXIT_CODE_QUIT_ALL, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         self.poll_refresh();
+        self.poll_update();
         self.check_external_cache_update();
 
-        ctx.request_repaint_after(Duration::from_secs(1));
+        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if Instant::now() >= self.next_refresh_at && self.refresh_rx.is_none() {
             self.start_refresh(ctx);
         }
@@ -437,6 +756,8 @@ impl eframe::App for HmtlApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_update_banner(ui, ctx);
+
             if self.show_settings {
                 self.render_settings(ui, ctx);
             }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=How Much Token Left
+GenericName=AI Coding Agent Quota Monitor
+Comment=Monitor remaining quota for CLI coding agents
+Exec=hmtl
+Icon=hmtl
+Terminal=false
+Categories=Utility;Development;Monitor;
+StartupWMClass=hmtl

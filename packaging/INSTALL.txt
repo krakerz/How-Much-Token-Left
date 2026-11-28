@@ -1,0 +1,26 @@
+hmtl — How Much Token Left
+===========================
+
+Install (from this unpacked archive):
+  ./install.sh
+
+This copies:
+  hmtl          -> ~/.local/bin/hmtl
+  hmtl.desktop  -> ~/.local/share/applications/hmtl.desktop
+  hmtl.svg      -> ~/.local/share/icons/hicolor/scalable/apps/hmtl.svg
+
+Ensure ~/.local/bin is on your PATH.
+
+Configuration (optional, created when saving Settings):
+  ~/.config/hmtl/config.toml
+
+Run:
+  hmtl            (GUI + system tray)
+  hmtl --tray     (start minimized to tray)
+  hmtl --cli      (terminal summary)
+
+Uninstall:
+  ./uninstall.sh
+
+Project:
+  https://github.com/krakerz/How-Much-Token-Left

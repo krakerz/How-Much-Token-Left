@@ -1,0 +1,140 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - README.md
+      - CHANGELOG.md
+      - LICENSE
+      - packaging/INSTALL.txt
+      - .gitignore
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Resolve version
+        id: version
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check if version tag already exists
+        id: gate
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.version.outputs.version }}" >/dev/null; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Build release archive
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          stage="hmtl-${version}-x86_64"
+          mkdir -p "$stage"
+          install -m 755 target/release/hmtl "$stage/hmtl"
+          install -m 644 packaging/hmtl.desktop "$stage/hmtl.desktop"
+          install -m 644 packaging/hmtl.svg "$stage/hmtl.svg"
+          install -m 644 packaging/INSTALL.txt "$stage/INSTALL.txt"
+          install -m 755 packaging/install.sh "$stage/install.sh"
+          install -m 755 packaging/uninstall.sh "$stage/uninstall.sh"
+          tar -czf "${stage}.tar.gz" "$stage"
+
+      - name: Build AppImage
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          install -m 755 target/release/hmtl AppDir/usr/bin/hmtl
+          install -m 644 packaging/hmtl.desktop AppDir/hmtl.desktop
+          install -m 644 packaging/hmtl.desktop AppDir/usr/share/applications/hmtl.desktop
+          install -m 644 packaging/hmtl.svg AppDir/hmtl.svg
+          install -m 644 packaging/hmtl.svg AppDir/usr/share/icons/hicolor/scalable/apps/hmtl.svg
+          ln -sf usr/bin/hmtl AppDir/AppRun
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage \
+            AppDir "hmtl-${version}-x86_64.AppImage"
+
+      - name: Extract release notes
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          scripts/release-notes.sh "$version" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            git log -n 10 --pretty=format:'- %s' > release-notes.md
+            echo "" >> release-notes.md
+          fi
+          printf '\n[Full changelog](%s/%s/blob/main/CHANGELOG.md)\n' \
+            "${{ github.server_url }}" "${{ github.repository }}" >> release-notes.md
+
+      - name: Sign release assets
+        if: steps.gate.outputs.released == 'false'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "error: RELEASE_SIGNING_KEY secret is missing" >&2
+            exit 1
+          fi
+          version="${{ steps.version.outputs.version }}"
+          archive="hmtl-${version}-x86_64.tar.gz"
+          appimage="hmtl-${version}-x86_64.AppImage"
+          key="$(mktemp)"
+          pub="$(mktemp)"
+          trap 'rm -f "$key" "$pub"' EXIT
+          chmod 600 "$key"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          openssl pkey -in "$key" -pubout -out "$pub"
+          for asset in "$archive" "$appimage"; do
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$asset" -out "${asset}.sig"
+            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$asset" -sigfile "${asset}.sig"
+          done
+
+      - name: Create draft release
+        if: steps.gate.outputs.released == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          body_path: release-notes.md
+          files: |
+            hmtl-${{ steps.version.outputs.version }}-x86_64.tar.gz
+            hmtl-${{ steps.version.outputs.version }}-x86_64.tar.gz.sig
+            hmtl-${{ steps.version.outputs.version }}-x86_64.AppImage
+            hmtl-${{ steps.version.outputs.version }}-x86_64.AppImage.sig

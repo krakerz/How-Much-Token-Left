@@ -35,6 +35,10 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
 /// Application configuration persisted as TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +50,8 @@ pub struct Config {
     pub compact_mode: bool,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -57,6 +63,7 @@ impl Default for Config {
             theme: Theme::System,
             compact_mode: false,
             minimize_to_tray: true,
+            check_updates: true,
         }
     }
 }
@@ -188,6 +195,7 @@ mod tests {
         assert_eq!(cfg.theme, Theme::Dark);
         assert!(cfg.compact_mode);
         assert!(cfg.minimize_to_tray);
+        assert!(cfg.check_updates);
     }
 
     #[test]
@@ -212,6 +220,7 @@ mod tests {
             theme: Theme::Light,
             compact_mode: true,
             minimize_to_tray: false,
+            check_updates: false,
         };
 
         cfg.save(&path).expect("save should succeed");

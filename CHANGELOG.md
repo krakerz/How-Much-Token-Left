@@ -12,3 +12,5 @@
 - Terminal table, pretty JSON, and Waybar custom module formatters
 - Desktop GUI (`eframe`/`egui`) titled `How Much Token Left` with per-agent quota cards, auto-refresh countdown, and settings panel with per-agent enable/disable filtering
 - Linux `StatusNotifierItem` system tray integration (`How Much Token Left`) with Lucide gauge icon and `--tray` startup mode
+- GitHub Actions release workflow building `tar.gz` and AppImage bundles with Ed25519 asset signatures
+- Ed25519-verified in-app self-update with startup check, progress banner, and one-click restart
