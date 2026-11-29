@@ -7,26 +7,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
-use crate::config::atomic_write;
+use crate::config::{atomic_write, cache_base_dir};
 use crate::model::QuotaSnapshot;
 
-/// Returns the default cache file path (`$XDG_CACHE_HOME/hmtl/cache.json`
-/// or `$HOME/.cache/hmtl/cache.json`).
+/// Returns the default cache file path (`%LOCALAPPDATA%\hmtl\cache.json` on
+/// Windows, `$XDG_CACHE_HOME/hmtl/cache.json` or `$HOME/.cache/hmtl/cache.json`
+/// on Unix).
 ///
 /// # Errors
 ///
-/// Returns an error if neither `XDG_CACHE_HOME` nor `HOME` is set.
+/// Returns an error if no platform cache or home environment variable is set.
 pub fn default_cache_path() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .context("neither XDG_CACHE_HOME nor HOME is set")?;
-            PathBuf::from(home).join(".cache")
-        }
-    };
-    Ok(base.join("hmtl").join("cache.json"))
+    Ok(cache_base_dir()?.join("hmtl").join("cache.json"))
 }
 
 /// Loads a cached [`QuotaSnapshot`] from `path`, returning `Ok(None)` if missing.

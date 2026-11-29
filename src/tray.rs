@@ -208,7 +208,197 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::sync::mpsc::{self, TryRecvError};
+    use std::thread;
+    use std::time::Duration;
+
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    use super::{TrayCommand, tray_status, tray_summary_lines};
+    use crate::icons;
+    use crate::model::QuotaSnapshot;
+
+    /// Handle to the running Windows system tray service.
+    pub struct TrayHandle {
+        update_tx: mpsc::Sender<QuotaSnapshot>,
+    }
+
+    impl TrayHandle {
+        /// Updates the tray tooltip, icon, and menu with a fresh [`QuotaSnapshot`].
+        pub fn update(&self, snapshot: QuotaSnapshot) {
+            let _ = self.update_tx.send(snapshot);
+        }
+    }
+
+    struct MenuIds {
+        toggle: MenuId,
+        refresh: MenuId,
+        quit: MenuId,
+    }
+
+    fn build_tray_menu(snapshot: &QuotaSnapshot) -> Result<(Menu, MenuIds), String> {
+        let menu = Menu::new();
+        for line in tray_summary_lines(snapshot) {
+            let item = MenuItem::new(line, false, None);
+            menu.append(&item).map_err(|e| e.to_string())?;
+        }
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
+
+        let toggle_item = MenuItem::new("Show / Hide Window", true, None);
+        let refresh_item = MenuItem::new("Refresh Now", true, None);
+        let quit_item = MenuItem::new("Quit", true, None);
+
+        let ids = MenuIds {
+            toggle: toggle_item.id().clone(),
+            refresh: refresh_item.id().clone(),
+            quit: quit_item.id().clone(),
+        };
+
+        menu.append(&toggle_item).map_err(|e| e.to_string())?;
+        menu.append(&refresh_item).map_err(|e| e.to_string())?;
+        menu.append(&quit_item).map_err(|e| e.to_string())?;
+
+        Ok((menu, ids))
+    }
+
+    fn build_tray_icon(snapshot: &QuotaSnapshot) -> Result<Icon, String> {
+        let status = tray_status(snapshot);
+        let rgba = icons::tray_icon_rgba(status, 32);
+        Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())
+    }
+
+    pub fn spawn_tray(
+        snapshot: QuotaSnapshot,
+        tx: mpsc::Sender<TrayCommand>,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Option<TrayHandle> {
+        let (update_tx, update_rx) = mpsc::channel::<QuotaSnapshot>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+        thread::spawn(move || {
+            let icon = match build_tray_icon(&snapshot) {
+                Ok(icon) => icon,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let (menu, mut ids) = match build_tray_menu(&snapshot) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let tooltip = tray_summary_lines(&snapshot).join("\n");
+
+            let tray_icon = match TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip(&tooltip)
+                .with_icon(icon)
+                .build()
+            {
+                Ok(tray) => tray,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+
+            let _ = ready_tx.send(Ok(()));
+
+            let icon_rx = TrayIconEvent::receiver();
+            let menu_rx = MenuEvent::receiver();
+
+            loop {
+                // SAFETY: MSG is zero-initialized and PeekMessageW/TranslateMessage/DispatchMessageW
+                // pump messages for this thread's hidden tray window.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                while let Ok(event) = icon_rx.try_recv() {
+                    let toggled = matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        }
+                    );
+                    if toggled {
+                        let _ = tx.send(TrayCommand::ToggleWindow);
+                        repaint();
+                    }
+                }
+
+                while let Ok(event) = menu_rx.try_recv() {
+                    if event.id == ids.toggle {
+                        let _ = tx.send(TrayCommand::ToggleWindow);
+                        repaint();
+                    } else if event.id == ids.refresh {
+                        let _ = tx.send(TrayCommand::RefreshNow);
+                        repaint();
+                    } else if event.id == ids.quit {
+                        let _ = tx.send(TrayCommand::Quit);
+                        repaint();
+                        return;
+                    }
+                }
+
+                let mut latest: Option<QuotaSnapshot> = None;
+                loop {
+                    match update_rx.try_recv() {
+                        Ok(snap) => latest = Some(snap),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+                if let Some(snap) = latest {
+                    if let Ok(new_icon) = build_tray_icon(&snap) {
+                        let _ = tray_icon.set_icon(Some(new_icon));
+                    }
+                    if let Ok((new_menu, new_ids)) = build_tray_menu(&snap) {
+                        ids = new_ids;
+                        tray_icon.set_menu(Some(Box::new(new_menu)));
+                    }
+                    let new_tooltip = tray_summary_lines(&snap).join("\n");
+                    let _ = tray_icon.set_tooltip(Some(&new_tooltip));
+                }
+
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Some(TrayHandle { update_tx }),
+            Ok(Err(err)) => {
+                eprintln!("warning: system tray unavailable: {err}");
+                None
+            }
+            Err(err) => {
+                eprintln!("warning: system tray thread exited: {err}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod platform {
     use std::sync::mpsc;
 

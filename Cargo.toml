@@ -1,6 +1,6 @@
 [package]
 name = "hmtl"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "How Much Token Left — quota monitor for CLI coding agents"
 
@@ -27,6 +27,10 @@ base64 = "0.22"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = "0.21"
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

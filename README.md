@@ -12,9 +12,9 @@ How Much Token Left — quota monitor for CLI coding agents.
 - Automatic detection of installed agents on `PATH` with parallel probing and configurable timeouts
 - Automatic cleanup of ephemeral session directories created by probes
 - Desktop GUI (`eframe`/`egui`) with per-agent cards, color-coded progress bars, countdown timer, and inline settings
-- Linux system tray (`StatusNotifierItem`) with status-tinted Lucide gauge icon, live quota tooltip/menu, and minimize-to-tray support
+- System tray integration (`StatusNotifierItem` on Linux, native tray icon on Windows) with status-tinted Lucide gauge icon, live quota tooltip/menu, and minimize-to-tray support
 - CLI table (`--cli`), pretty JSON (`--json`), and single-line Waybar JSON (`--waybar`) output modes
-- Disk cache (`~/.cache/hmtl/cache.json`) and TOML configuration (`~/.config/hmtl/config.toml`)
+- Disk cache (`~/.cache/hmtl/cache.json` on Linux, `%LOCALAPPDATA%\hmtl\cache.json` on Windows) and TOML configuration (`~/.config/hmtl/config.toml` on Linux, `%APPDATA%\hmtl\config.toml` on Windows)
 
 ## Dependencies
 
@@ -31,11 +31,17 @@ How Much Token Left — quota monitor for CLI coding agents.
 
 ## Installation
 
-Build from source and install the binary onto your `PATH`:
+### Linux
+
+Download the `.tar.gz` or `.AppImage` from GitHub Releases, or build from source:
 
 ```bash
 cargo install --path .
 ```
+
+### Windows
+
+Download `hmtl-<version>-x86_64-windows.zip` from GitHub Releases and extract it (for example to `%LOCALAPPDATA%\Programs\hmtl\`), then run `hmtl.exe`. See `packaging/INSTALL-windows.txt` for details.
 
 ## Building from source
 

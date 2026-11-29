@@ -1,5 +1,10 @@
 //! Binary entry point for `hmtl` ("How Much Token Left").
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod cache;
 mod cli;
 mod config;
@@ -25,6 +30,19 @@ use crate::format::ColorMode;
 use crate::model::QuotaSnapshot;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: AttachConsole with ATTACH_PARENT_PROCESS is safe to call once at
+        // process startup; failures (e.g., when launched from Explorer) are ignored.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+
+    update::clean_up_previous();
+
     let action = match cli::parse_from_env() {
         Ok(action) => action,
         Err(err) => {
