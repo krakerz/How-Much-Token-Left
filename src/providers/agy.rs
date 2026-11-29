@@ -1,14 +1,24 @@
 //! Antigravity (`agy /usage`) provider implementation.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+use regex::Regex;
 
 use crate::model::{ProviderId, QuotaWindow};
 use crate::providers::{
-    Provider, build_window, extract_inline_label, find_nearby_reset, home_dir,
+    PctKind, Provider, build_window, extract_inline_label, find_nearby_reset, home_dir,
     parse_compact_statusline, parse_pct_line,
 };
 use crate::pty_probe::PtyCommand;
+
+static BAR_PCT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\]\s*(\d+(?:\.\d+)?)\s*%").expect("bar pct regex must compile"));
+
+static STANDALONE_PCT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$").expect("standalone pct regex must compile")
+});
 
 /// Provider adapter for the `agy` CLI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,7 +47,7 @@ impl Provider for AgyProvider {
             args: Vec::new(),
             env_remove: Vec::new(),
             env_set: Vec::new(),
-            trigger_command: String::new(),
+            trigger_command: "/quota\r".to_owned(),
             exit_sequences: vec![
                 "\x1b".to_owned(),
                 "/exit\r".to_owned(),
@@ -63,11 +73,27 @@ impl Provider for AgyProvider {
         }
 
         let mut windows = Vec::new();
+        let mut current_group: Option<String> = None;
+        let mut pending_limit: Option<(&'static str, PctKind)> = None;
         let mut pending_label: Option<String> = None;
 
         for (idx, raw) in lines.iter().enumerate() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
+                continue;
+            }
+
+            if let Some((window_label, kind)) = pending_limit
+                && let Some(pct) = parse_bar_pct(trimmed)
+            {
+                let label = match &current_group {
+                    Some(group) => format!("{group} · {window_label}"),
+                    None => window_label.to_owned(),
+                };
+                let reset_text = find_nearby_reset(lines, idx, 2);
+                windows.push(build_window(label, pct, kind, reset_text));
+                pending_limit = None;
+                pending_label = None;
                 continue;
             }
 
@@ -78,10 +104,17 @@ impl Provider for AgyProvider {
                 let reset_text = find_nearby_reset(lines, idx, 2);
                 windows.push(build_window(label, pct, kind, reset_text));
                 pending_label = None;
+                pending_limit = None;
                 continue;
             }
 
-            if looks_like_heading(trimmed) {
+            if let Some(group) = parse_model_group_heading(trimmed) {
+                current_group = Some(group);
+                pending_limit = None;
+                pending_label = None;
+            } else if let Some(limit) = parse_limit_heading(trimmed) {
+                pending_limit = Some(limit);
+            } else if looks_like_heading(trimmed) {
                 pending_label = Some(trimmed.trim_end_matches(':').to_owned());
             }
         }
@@ -95,6 +128,71 @@ impl Provider for AgyProvider {
 
         Ok(windows)
     }
+}
+
+fn parse_model_group_heading(line: &str) -> Option<String> {
+    if line == "GEMINI MODELS" {
+        return Some("Gemini".to_owned());
+    }
+    if line == "CLAUDE AND GPT MODELS" {
+        return Some("Claude & GPT".to_owned());
+    }
+    let prefix = line.strip_suffix(" MODELS")?.trim();
+    if prefix.is_empty()
+        || line.chars().any(|c| c.is_lowercase())
+        || !prefix.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let normalized = prefix
+        .split_whitespace()
+        .map(|word| {
+            if word == "AND" {
+                "&".to_owned()
+            } else {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = first.to_uppercase().to_string();
+                        out.push_str(&chars.as_str().to_lowercase());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(normalized)
+}
+
+fn parse_limit_heading(line: &str) -> Option<(&'static str, PctKind)> {
+    if line.starts_with('│') || line.starts_with('└') {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    let kind = if lower.contains("used") {
+        PctKind::Used
+    } else if lower.contains("remaining") {
+        PctKind::Remaining
+    } else {
+        return None;
+    };
+
+    if lower.contains("weekly") {
+        Some(("weekly", kind))
+    } else if lower.contains("five hour") || lower.contains("5h") || lower.contains("5-hour") {
+        Some(("5h", kind))
+    } else {
+        None
+    }
+}
+
+fn parse_bar_pct(line: &str) -> Option<f32> {
+    let caps = BAR_PCT_RE
+        .captures(line)
+        .or_else(|| STANDALONE_PCT_RE.captures(line))?;
+    caps.get(1)?.as_str().parse().ok()
 }
 
 fn looks_like_heading(line: &str) -> bool {
@@ -188,5 +286,62 @@ mod tests {
         assert_eq!(windows[1].label, "weekly");
         assert_eq!(windows[1].used_pct, 29.0);
         assert_eq!(windows[1].reset_text.as_deref(), Some("5d18h"));
+    }
+
+    #[test]
+    fn parses_models_and_quota_screen() {
+        let screen = render(
+            "└ Models & Quota\r\n\
+              \r\n\
+              Account: user@example.com\r\n\
+              \r\n\
+              GEMINI MODELS\r\n\
+              Models within this group: Gemini 4 Neon, Gemini 4 Carbon\r\n\
+              \r\n\
+              Weekly Limit Remaining\r\n\
+              [████████████░░░░░░░░░░] 35.93%\r\n\
+              Refreshes in 3d 21h 49m\r\n\
+              \r\n\
+              Five Hour Limit Remaining\r\n\
+              [████████████████████░░] 92.27%\r\n\
+              Refreshes in 3h 14m\r\n\
+              \r\n\
+              CLAUDE AND GPT MODELS\r\n\
+              Models within this group: Claude Opus 5.5, Claude Sonnet 5.5\r\n\
+              \r\n\
+              Weekly Limit Remaining\r\n\
+              [███████████░░░░░░░░░░░] 50.00%\r\n\
+              Refreshes in 3d 16h 20m\r\n"
+                .as_bytes(),
+        );
+
+        let windows = AgyProvider
+            .parse_screen(&screen)
+            .expect("should parse agy Models & Quota screen");
+        assert_eq!(windows.len(), 3);
+
+        assert_eq!(windows[0].label, "Gemini · weekly");
+        assert!((windows[0].remaining_pct - 35.93).abs() < 0.01);
+        assert!((windows[0].used_pct - 64.07).abs() < 0.01);
+        assert_eq!(
+            windows[0].reset_text.as_deref(),
+            Some("Refreshes in 3d 21h 49m")
+        );
+
+        assert_eq!(windows[1].label, "Gemini · 5h");
+        assert!((windows[1].remaining_pct - 92.27).abs() < 0.01);
+        assert!((windows[1].used_pct - 7.73).abs() < 0.01);
+        assert_eq!(
+            windows[1].reset_text.as_deref(),
+            Some("Refreshes in 3h 14m")
+        );
+
+        assert_eq!(windows[2].label, "Claude & GPT · weekly");
+        assert!((windows[2].remaining_pct - 50.0).abs() < 0.01);
+        assert!((windows[2].used_pct - 50.0).abs() < 0.01);
+        assert_eq!(
+            windows[2].reset_text.as_deref(),
+            Some("Refreshes in 3d 16h 20m")
+        );
     }
 }
