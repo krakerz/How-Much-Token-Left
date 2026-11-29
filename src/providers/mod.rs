@@ -25,8 +25,9 @@ static PCT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("percentage regex must compile")
 });
 
-static RESET_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bresets?\b.*").expect("reset regex must compile"));
+static RESET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:resets?|refreshes)\b.*").expect("reset regex must compile")
+});
 
 static COMPACT_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(5h|wk|weekly|7d)\s+(\d+(?:\.\d+)?)\s*%(?:\s*\(([^)]+)\))?")
@@ -258,7 +259,7 @@ pub(crate) fn extract_inline_label(line: &str) -> Option<String> {
     }
 }
 
-/// Extracts the reset description starting at `Reset` / `Resets` / `resets`, if present.
+/// Extracts the reset description starting at `Reset` / `Resets` / `Refreshes`, if present.
 pub(crate) fn extract_reset_text(line: &str) -> Option<String> {
     let mat = RESET_RE.find(line)?;
     let trimmed = mat.as_str().trim();
@@ -354,6 +355,18 @@ mod tests {
         assert_eq!(
             resolve_windows_candidate("claude", &dirs),
             Some(exe_in_dir1)
+        );
+    }
+
+    #[test]
+    fn extract_reset_text_matches_resets_and_refreshes() {
+        assert_eq!(
+            extract_reset_text("Refreshes in 3d 21h 49m").as_deref(),
+            Some("Refreshes in 3d 21h 49m")
+        );
+        assert_eq!(
+            extract_reset_text("  Resets in 4h 12m  ").as_deref(),
+            Some("Resets in 4h 12m")
         );
     }
 }

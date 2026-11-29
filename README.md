@@ -31,6 +31,19 @@ How Much Token Left — quota monitor for CLI coding agents.
 
 ## Installation
 
+### Prerequisites: install & sign in to CLI agents
+
+`hmtl` reads quota directly from your local CLI coding agents (any agent not installed is skipped automatically, and you can toggle agents in **Settings**).
+
+1. **Install the CLI tools** you want to monitor:
+   - **Claude Code (`claude`):** Windows PowerShell `irm https://claude.ai/install.ps1 | iex` (or `winget install Anthropic.ClaudeCode`), Linux/macOS `curl -fsSL https://claude.ai/install.sh | bash`
+   - **OpenAI Codex (`codex`):** `npm install -g @openai/codex` (or Windows PowerShell `irm https://chatgpt.com/codex/install.ps1 | iex`)
+   - **Google Gemini CLI (`gemini`):** `npm install -g @google/gemini-cli` (requires Node.js 20+)
+   - **OpenCode (`opencode`):** `npm install -g opencode-ai` (or installer from `https://opencode.ai`; reports local stats only, no plan quota %)
+   - **Antigravity (`agy`):** Install Antigravity CLI for your OS
+2. **Sign in once per tool:** Open a terminal, run each installed CLI (`claude`, `agy`, `codex`, `gemini`), and complete its login/authentication flow. You can verify it works by running its quota command inside the CLI (`/usage` for Claude, `/quota` for Antigravity, `/status` for Codex, `/stats model` for Gemini).
+3. **Launch `hmtl`:** Once signed in, `hmtl` probes your enabled agents automatically on startup and on the refresh timer.
+
 ### Linux
 
 Download the `.tar.gz` or `.AppImage` from GitHub Releases, or build from source:
@@ -106,7 +119,7 @@ Add a custom module to your Waybar config:
 
 ### Configuration
 
-`hmtl` reads `~/.config/hmtl/config.toml` (created when you click **Save** in the GUI settings panel):
+`hmtl` reads `~/.config/hmtl/config.toml` on Linux or `%APPDATA%\hmtl\config.toml` on Windows (created when you click **Save** in the GUI settings panel):
 
 ```toml
 refresh_seconds = 300
@@ -115,6 +128,7 @@ enabled_providers = ["claude", "agy", "opencode", "codex", "gemini"]
 theme = "system"
 compact_mode = false
 minimize_to_tray = true
+check_updates = true
 ```
 
 ## FAQ

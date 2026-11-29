@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-11-29
+
+### Fixed
+- Antigravity (`agy`) quota probing on Windows and installs without a custom compact statusline: trigger `/quota`, parse the native `Models & Quota` layout (`GEMINI MODELS`, `CLAUDE AND GPT MODELS`, weekly/5h progress bars), and capture `Refreshes in ...` reset strings
+
 ## [0.2.0] — 2026-11-29
 
 ### Added
