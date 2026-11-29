@@ -35,7 +35,7 @@ pub fn sandbox_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn prepare_pty_program(
+pub(crate) fn prepare_pty_program(
     program: &Path,
     args: &[String],
     is_windows: bool,
@@ -76,11 +76,18 @@ pub struct PtyCommand {
     pub auto_confirm: Option<(String, String)>,
 }
 
-/// Captured terminal screen lines and timeout status from [`run_pty_probe`].
+/// Captured terminal screen lines, timeout status, and byte count from [`run_pty_probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtyProbeResult {
     pub screen_lines: Vec<String>,
     pub timed_out: bool,
+    pub bytes_received: usize,
+}
+
+/// Returns `true` when `bytes` contains an ANSI Device Status Report (`ESC [ 6 n`) query.
+#[must_use]
+pub(crate) fn contains_dsr_query(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"\x1b[6n")
 }
 
 /// Extracts the rendered grid rows from a `vt100::Screen`, trimming trailing whitespace.
@@ -165,6 +172,7 @@ pub fn run_pty_probe(
     let mut auto_confirmed = false;
     let mut finished_early = false;
     let mut eof = false;
+    let mut bytes_received: usize = 0;
 
     while initial_complete_at.is_some() || Instant::now() < initial_deadline {
         let loop_deadline = match initial_complete_at {
@@ -172,7 +180,13 @@ pub fn run_pty_probe(
             None => initial_deadline,
         };
         let step = remaining_step(loop_deadline, POLL_INTERVAL);
-        match drain_or_wait(&rx, &mut parser, step) {
+        let (status, chunk_bytes, saw_dsr) = drain_or_wait(&rx, &mut parser, step);
+        bytes_received += chunk_bytes;
+        if saw_dsr && !matches!(status, DrainStatus::Disconnected) {
+            let _ = writer.write_all(b"\x1b[1;1R");
+            let _ = writer.flush();
+        }
+        match status {
             DrainStatus::Data => {
                 let now = Instant::now();
                 if first_output_at.is_none() {
@@ -227,7 +241,16 @@ pub fn run_pty_probe(
     }
 
     if !eof && !finished_early && !cmd.trigger_command.is_empty() {
-        let _ = writer.write_all(cmd.trigger_command.as_bytes());
+        if let Some(body) = cmd.trigger_command.strip_suffix('\r')
+            && !body.is_empty()
+        {
+            let _ = writer.write_all(body.as_bytes());
+            let _ = writer.flush();
+            thread::sleep(Duration::from_millis(150));
+            let _ = writer.write_all(b"\r");
+        } else {
+            let _ = writer.write_all(cmd.trigger_command.as_bytes());
+        }
         let _ = writer.flush();
     }
 
@@ -253,7 +276,13 @@ pub fn run_pty_probe(
             };
             let step = remaining_step(target, POLL_INTERVAL);
 
-            match drain_or_wait(&rx, &mut parser, step) {
+            let (status, chunk_bytes, saw_dsr) = drain_or_wait(&rx, &mut parser, step);
+            bytes_received += chunk_bytes;
+            if saw_dsr && !matches!(status, DrainStatus::Disconnected) {
+                let _ = writer.write_all(b"\x1b[1;1R");
+                let _ = writer.flush();
+            }
+            match status {
                 DrainStatus::Data | DrainStatus::Timeout => {
                     screen_lines = extract_screen_lines(parser.screen());
                     if complete_at.is_none() && is_complete(&screen_lines) {
@@ -293,6 +322,7 @@ pub fn run_pty_probe(
     Ok(PtyProbeResult {
         screen_lines,
         timed_out,
+        bytes_received,
     })
 }
 
@@ -306,22 +336,31 @@ fn drain_or_wait(
     rx: &mpsc::Receiver<Vec<u8>>,
     parser: &mut vt100::Parser,
     wait: Duration,
-) -> DrainStatus {
+) -> (DrainStatus, usize, bool) {
+    let mut total_bytes = 0;
+    let mut saw_dsr = false;
+
     match rx.recv_timeout(wait) {
         Ok(chunk) => {
+            total_bytes += chunk.len();
+            saw_dsr |= contains_dsr_query(&chunk);
             parser.process(&chunk);
         }
-        Err(RecvTimeoutError::Timeout) => return DrainStatus::Timeout,
-        Err(RecvTimeoutError::Disconnected) => return DrainStatus::Disconnected,
+        Err(RecvTimeoutError::Timeout) => return (DrainStatus::Timeout, 0, false),
+        Err(RecvTimeoutError::Disconnected) => return (DrainStatus::Disconnected, 0, false),
     }
 
     loop {
         match rx.try_recv() {
             Ok(chunk) => {
+                total_bytes += chunk.len();
+                saw_dsr |= contains_dsr_query(&chunk);
                 parser.process(&chunk);
             }
-            Err(mpsc::TryRecvError::Empty) => return DrainStatus::Data,
-            Err(mpsc::TryRecvError::Disconnected) => return DrainStatus::Disconnected,
+            Err(mpsc::TryRecvError::Empty) => return (DrainStatus::Data, total_bytes, saw_dsr),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return (DrainStatus::Disconnected, total_bytes, saw_dsr);
+            }
         }
     }
 }
@@ -395,6 +434,10 @@ mod tests {
 
         assert!(!result.timed_out, "probe should not time out");
         assert!(
+            result.bytes_received > 0,
+            "expected non-zero bytes received"
+        );
+        assert!(
             result
                 .screen_lines
                 .iter()
@@ -402,6 +445,14 @@ mod tests {
             "expected 'used 42%' in screen lines: {:?}",
             result.screen_lines
         );
+    }
+
+    #[test]
+    fn contains_dsr_query_detects_escape_sequence() {
+        assert!(!contains_dsr_query(b""));
+        assert!(!contains_dsr_query(b"\x1b[5nhello\x1b[2J"));
+        assert!(contains_dsr_query(b"\x1b[6n"));
+        assert!(contains_dsr_query(b"prefix\x1b[6nsuffix"));
     }
 
     #[test]

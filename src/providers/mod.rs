@@ -7,13 +7,15 @@ pub mod codex;
 pub mod gemini;
 pub mod opencode;
 
+use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::model::{ProviderId, QuotaReport, QuotaSnapshot, QuotaWindow};
@@ -98,44 +100,143 @@ pub trait Provider: Sync {
         };
 
         let snapshot = SessionSnapshot::capture(&self.session_dirs(sandbox));
-        let cmd = self.build_command(binary);
+        let cmd = self.build_command(binary.clone());
+        let (wrapped_program, wrapped_args) =
+            pty_probe::prepare_pty_program(&binary, &cmd.args, cfg!(target_os = "windows"));
         let probe_res =
             pty_probe::run_pty_probe(&cmd, sandbox, timeout, |lines| self.is_complete(lines));
         let _ = snapshot.cleanup_new();
 
         match probe_res {
-            Err(err) => QuotaReport {
-                provider: self.id(),
-                installed: true,
-                windows: Vec::new(),
-                fetched_at: Utc::now(),
-                error: Some(format!("{err:#}")),
-            },
-            Ok(res) => match self.parse_screen(&res.screen_lines) {
-                Ok(windows) => QuotaReport {
+            Err(err) => {
+                let fetched_at = Utc::now();
+                let error = format!("{err:#}");
+                write_probe_debug_log(&ProbeDebugEntry {
+                    timestamp: fetched_at,
+                    provider: self.id(),
+                    binary: &binary,
+                    wrapped_program: &wrapped_program,
+                    wrapped_args: &wrapped_args,
+                    cwd: sandbox,
+                    timed_out: false,
+                    bytes_received: 0,
+                    error: &error,
+                    screen_lines: &[],
+                });
+                QuotaReport {
                     provider: self.id(),
                     installed: true,
-                    windows,
-                    fetched_at: Utc::now(),
-                    error: None,
-                },
+                    windows: Vec::new(),
+                    fetched_at,
+                    error: Some(error),
+                }
+            }
+            Ok(res) => match self.parse_screen(&res.screen_lines) {
+                Ok(windows) => {
+                    if let Ok(path) = probe_debug_log_path(self.id()) {
+                        let _ = fs::remove_file(path);
+                    }
+                    QuotaReport {
+                        provider: self.id(),
+                        installed: true,
+                        windows,
+                        fetched_at: Utc::now(),
+                        error: None,
+                    }
+                }
                 Err(parse_err) => {
+                    let fetched_at = Utc::now();
                     let error = if res.timed_out {
                         format!("timed out after {}s: {parse_err}", timeout.as_secs())
                     } else {
                         parse_err
                     };
+                    write_probe_debug_log(&ProbeDebugEntry {
+                        timestamp: fetched_at,
+                        provider: self.id(),
+                        binary: &binary,
+                        wrapped_program: &wrapped_program,
+                        wrapped_args: &wrapped_args,
+                        cwd: sandbox,
+                        timed_out: res.timed_out,
+                        bytes_received: res.bytes_received,
+                        error: &error,
+                        screen_lines: &res.screen_lines,
+                    });
                     QuotaReport {
                         provider: self.id(),
                         installed: true,
                         windows: Vec::new(),
-                        fetched_at: Utc::now(),
+                        fetched_at,
                         error: Some(error),
                     }
                 }
             },
         }
     }
+}
+
+/// Returns the diagnostic log path for failed probes of `provider`
+/// (`%LOCALAPPDATA%\hmtl\probe-debug-<provider>.log` on Windows,
+/// `$XDG_CACHE_HOME/hmtl/probe-debug-<provider>.log` or
+/// `$HOME/.cache/hmtl/probe-debug-<provider>.log` on Unix).
+///
+/// # Errors
+///
+/// Returns an error if no platform cache or home environment variable is set.
+pub fn probe_debug_log_path(provider: ProviderId) -> Result<PathBuf> {
+    Ok(crate::config::cache_base_dir()?
+        .join("hmtl")
+        .join(format!("probe-debug-{}.log", provider.as_str())))
+}
+
+struct ProbeDebugEntry<'a> {
+    timestamp: DateTime<Utc>,
+    provider: ProviderId,
+    binary: &'a Path,
+    wrapped_program: &'a Path,
+    wrapped_args: &'a [String],
+    cwd: &'a Path,
+    timed_out: bool,
+    bytes_received: usize,
+    error: &'a str,
+    screen_lines: &'a [String],
+}
+
+fn format_probe_debug_log(entry: &ProbeDebugEntry<'_>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "timestamp_utc: {}", entry.timestamp.to_rfc3339());
+    let _ = writeln!(out, "provider: {}", entry.provider.as_str());
+    let _ = writeln!(out, "binary: {}", entry.binary.display());
+    let _ = writeln!(
+        out,
+        "wrapped_command: {} {:?}",
+        entry.wrapped_program.display(),
+        entry.wrapped_args
+    );
+    let _ = writeln!(out, "cwd: {}", entry.cwd.display());
+    let _ = writeln!(out, "timed_out: {}", entry.timed_out);
+    let _ = writeln!(out, "bytes_received: {}", entry.bytes_received);
+    let _ = writeln!(out, "error: {}", entry.error);
+    let _ = writeln!(out, "screen_lines:");
+    for (idx, line) in entry.screen_lines.iter().enumerate() {
+        if !line.trim().is_empty() {
+            let _ = writeln!(out, "row {:02}: {line}", idx + 1);
+        }
+    }
+    out
+}
+
+fn write_probe_debug_log(entry: &ProbeDebugEntry<'_>) {
+    let Ok(path) = probe_debug_log_path(entry.provider) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let _ = fs::write(path, format_probe_debug_log(entry));
 }
 
 /// Probes all `enabled` providers in parallel and returns a [`QuotaSnapshot`]
@@ -368,5 +469,41 @@ mod tests {
             extract_reset_text("  Resets in 4h 12m  ").as_deref(),
             Some("Resets in 4h 12m")
         );
+    }
+
+    #[test]
+    fn format_probe_debug_log_includes_metadata_and_numbered_screen_lines() {
+        let timestamp = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let wrapped_args = vec!["/C".to_owned(), "claude.cmd".to_owned()];
+        let lines = vec![
+            String::new(),
+            "Welcome to Claude".to_owned(),
+            "   ".to_owned(),
+            "Error: not logged in".to_owned(),
+        ];
+        let rendered = format_probe_debug_log(&ProbeDebugEntry {
+            timestamp,
+            provider: ProviderId::Claude,
+            binary: Path::new(r"C:\npm\claude.cmd"),
+            wrapped_program: Path::new("cmd.exe"),
+            wrapped_args: &wrapped_args,
+            cwd: Path::new(r"C:\cache\hmtl\sandbox"),
+            timed_out: true,
+            bytes_received: 512,
+            error: "timed out after 20s: missing quota",
+            screen_lines: &lines,
+        });
+
+        assert!(rendered.contains("provider: claude"));
+        assert!(rendered.contains(r"binary: C:\npm\claude.cmd"));
+        assert!(rendered.contains("timed_out: true"));
+        assert!(rendered.contains("bytes_received: 512"));
+        assert!(rendered.contains("error: timed out after 20s: missing quota"));
+        assert!(rendered.contains("row 02: Welcome to Claude"));
+        assert!(rendered.contains("row 04: Error: not logged in"));
+        assert!(!rendered.contains("row 01:"));
+        assert!(!rendered.contains("row 03:"));
     }
 }

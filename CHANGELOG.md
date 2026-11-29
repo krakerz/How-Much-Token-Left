@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-11-29
+
+### Added
+- Automatic probe failure diagnostic logging to `probe-debug-<provider>.log` in the cache directory (`%LOCALAPPDATA%\hmtl\` on Windows, `$XDG_CACHE_HOME/hmtl/` on Unix), cleaned up automatically on subsequent successful probes
+
+### Fixed
+- Windows ConPTY probes hanging on CLI agents that emit ANSI Device Status Report (`\x1b[6n`) cursor-position queries by replying with `\x1b[1;1R`
+
 ## [0.2.1] — 2026-11-29
 
 ### Fixed
