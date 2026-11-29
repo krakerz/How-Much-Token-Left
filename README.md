@@ -40,7 +40,7 @@ How Much Token Left — quota monitor for CLI coding agents.
    - **OpenAI Codex (`codex`):** `npm install -g @openai/codex` (or Windows PowerShell `irm https://chatgpt.com/codex/install.ps1 | iex`)
    - **Google Gemini CLI (`gemini`):** `npm install -g @google/gemini-cli` (requires Node.js 20+)
    - **OpenCode (`opencode`):** `npm install -g opencode-ai` (or installer from `https://opencode.ai`; reports local stats only, no plan quota %)
-   - **Antigravity (`agy`):** Install Antigravity CLI for your OS
+   - **Antigravity (`agy`):** Windows PowerShell `irm https://antigravity.google/cli/install.ps1 | iex` (or install Antigravity CLI for your OS)
 2. **Sign in once per tool:** Open a terminal, run each installed CLI (`claude`, `agy`, `codex`, `gemini`), and complete its login/authentication flow. You can verify it works by running its quota command inside the CLI (`/usage` for Claude, `/quota` for Antigravity, `/status` for Codex, `/stats model` for Gemini).
 3. **Launch `hmtl`:** Once signed in, `hmtl` probes your enabled agents automatically on startup and on the refresh timer.
 
