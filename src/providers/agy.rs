@@ -55,8 +55,8 @@ impl Provider for AgyProvider {
                 "\x04".to_owned(),
             ],
             settle_delay: Duration::from_millis(800),
-            ready_markers: vec!["Antigravity".to_owned(), "agy".to_owned(), ">".to_owned()],
-            auto_confirm: None,
+            ready_markers: vec!["? for shortcuts".to_owned(), "shift+tab".to_owned()],
+            auto_confirm: Some(("esc to dismiss".to_owned(), "\x1b".to_owned())),
         }
     }
 
