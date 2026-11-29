@@ -5,6 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,9 +48,23 @@ const MAX_ASSET_BYTES: u64 = 100 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallKind {
     /// `install.sh` from the release archive: the binary in `~/.local/bin/hmtl`.
+    #[cfg_attr(
+        all(target_os = "windows", not(test)),
+        expect(dead_code, reason = "constructed on Unix")
+    )]
     Archive,
     /// An AppImage file.
+    #[cfg_attr(
+        all(target_os = "windows", not(test)),
+        expect(dead_code, reason = "constructed on Unix")
+    )]
     AppImage(PathBuf),
+    /// A portable Windows zip install (`hmtl.exe`).
+    #[cfg_attr(
+        all(not(target_os = "windows"), not(test)),
+        expect(dead_code, reason = "constructed on Windows")
+    )]
+    WindowsZip(PathBuf),
     /// Running from a build tree or another install method; updating does not apply.
     Source,
 }
@@ -61,32 +76,30 @@ impl InstallKind {
         match self {
             InstallKind::Archive => "installed with install.sh",
             InstallKind::AppImage(_) => "AppImage",
+            InstallKind::WindowsZip(_) => "Windows portable zip",
             InstallKind::Source => {
-                "source build — updates are for installed builds (install.sh or AppImage)"
+                "source build — updates are for installed builds (install.sh, AppImage, or Windows zip)"
             }
         }
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 fn installed_binary() -> Result<PathBuf> {
-    let home = home_dir().context("HOME is not set")?;
+    let home = crate::config::home_dir().context("HOME is not set")?;
     Ok(home.join(".local/bin/hmtl"))
 }
 
 fn staging_dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home_dir()
-            .context("neither XDG_CACHE_HOME nor HOME is set")?
-            .join(".cache"),
-    };
-    Ok(base.join("hmtl/update"))
+    Ok(crate::config::cache_base_dir()?.join("hmtl").join("update"))
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "used by Windows install_kind detection and tests")
+)]
+fn is_cargo_build_exe(exe: &Path) -> bool {
+    let normalized = exe.to_string_lossy().replace('\\', "/");
+    normalized.contains("/target/debug/") || normalized.contains("/target/release/")
 }
 
 /// Detects how the running `hmtl` binary was installed.
@@ -94,23 +107,37 @@ fn staging_dir() -> Result<PathBuf> {
 pub fn install_kind() -> InstallKind {
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|p| p.canonicalize().ok());
-    // $APPIMAGE is inherited by child processes; only trust it when our executable
-    // resides inside the mounted $APPDIR.
-    if let (Some(appimage), Some(appdir)) =
-        (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
-        && let (Some(exe), Ok(appdir)) = (&exe, Path::new(&appdir).canonicalize())
-        && exe.starts_with(appdir)
+        .and_then(|p| p.canonicalize().ok().or(Some(p)));
+
+    #[cfg(target_os = "windows")]
     {
-        return InstallKind::AppImage(PathBuf::from(appimage));
+        if let Some(exe) = exe
+            && !is_cargo_build_exe(&exe)
+        {
+            return InstallKind::WindowsZip(exe);
+        }
+        InstallKind::Source
     }
-    if let (Some(exe), Ok(bin)) = (&exe, installed_binary())
-        && let Ok(canon_bin) = bin.canonicalize()
-        && *exe == canon_bin
+
+    #[cfg(not(target_os = "windows"))]
     {
-        return InstallKind::Archive;
+        // $APPIMAGE is inherited by child processes; only trust it when our executable
+        // resides inside the mounted $APPDIR.
+        if let (Some(appimage), Some(appdir)) =
+            (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+            && let (Some(exe), Ok(appdir)) = (&exe, Path::new(&appdir).canonicalize())
+            && exe.starts_with(appdir)
+        {
+            return InstallKind::AppImage(PathBuf::from(appimage));
+        }
+        if let (Some(exe), Ok(bin)) = (&exe, installed_binary())
+            && let Ok(canon_bin) = bin.canonicalize()
+            && *exe == canon_bin
+        {
+            return InstallKind::Archive;
+        }
+        InstallKind::Source
     }
-    InstallKind::Source
 }
 
 /// Returns the compiled package version.
@@ -260,6 +287,7 @@ fn pick_update(
     let asset_name = match kind {
         InstallKind::Archive => format!("hmtl-{version}-x86_64.tar.gz"),
         InstallKind::AppImage(_) => format!("hmtl-{version}-x86_64.AppImage"),
+        InstallKind::WindowsZip(_) => format!("hmtl-{version}-x86_64-windows.zip"),
         InstallKind::Source => return None,
     };
     let sig_name = format!("{asset_name}.sig");
@@ -460,6 +488,7 @@ pub fn apply(info: &UpdateInfo, kind: &InstallKind, progress: &Progress) -> Resu
     match kind {
         InstallKind::Archive => apply_archive(info, progress, allow_unpinned),
         InstallKind::AppImage(path) => apply_appimage(path, info, progress, allow_unpinned),
+        InstallKind::WindowsZip(path) => apply_windows_zip(path, info, progress, allow_unpinned),
         InstallKind::Source => bail!("updates apply to installed builds only"),
     }
 }
@@ -539,6 +568,17 @@ fn find_bundle(staging: &Path) -> Option<PathBuf> {
         .find(|dir| is_bundle(dir))
 }
 
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting permissions on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn apply_appimage(
     target: &Path,
     info: &UpdateInfo,
@@ -547,9 +587,7 @@ fn apply_appimage(
 ) -> Result<()> {
     let part = target.with_extension("AppImage.part");
     download_verified_asset(info, &part, progress, allow_unpinned)?;
-    if let Err(err) = fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("setting permissions on {}", part.display()))
-    {
+    if let Err(err) = set_executable(&part) {
         let _ = fs::remove_file(&part);
         return Err(err);
     }
@@ -566,6 +604,128 @@ fn apply_appimage(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn apply_windows_zip(
+    target: &Path,
+    info: &UpdateInfo,
+    progress: &Progress,
+    allow_unpinned: bool,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let staging = staging_dir()?;
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)
+        .with_context(|| format!("creating staging directory {}", staging.display()))?;
+
+    let result = (|| -> Result<()> {
+        let zip_part = staging.join("update.zip.part");
+        download_verified_asset(info, &zip_part, progress, allow_unpinned)?;
+
+        let extract_dir = staging.join("extract");
+        fs::create_dir_all(&extract_dir)
+            .with_context(|| format!("creating extract directory {}", extract_dir.display()))?;
+
+        let status = Command::new("tar")
+            .arg("-xf")
+            .arg(&zip_part)
+            .arg("-C")
+            .arg(&extract_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .context("running tar to extract Windows update zip")?;
+        if !status.success() {
+            bail!("couldn't unpack {}", info.asset_name);
+        }
+
+        let new_exe = find_windows_exe(&extract_dir)
+            .context("update zip does not contain a regular hmtl.exe")?;
+        replace_file_with_rollback(target, &new_exe)
+    })();
+
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_windows_zip(
+    _target: &Path,
+    _info: &UpdateInfo,
+    _progress: &Progress,
+    _allow_unpinned: bool,
+) -> Result<()> {
+    bail!("Windows zip updates only apply on Windows")
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "used by Windows self-update extraction and tests")
+)]
+fn find_windows_exe(extract_dir: &Path) -> Option<PathBuf> {
+    let direct = extract_dir.join("hmtl.exe");
+    if is_regular_non_symlink_file(&direct) {
+        return Some(direct);
+    }
+    fs::read_dir(extract_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|ft| ft.is_dir() && !ft.is_symlink())
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.path().join("hmtl.exe"))
+        .find(|candidate| is_regular_non_symlink_file(candidate))
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(
+        dead_code,
+        reason = "used by Windows in-place binary replacement and tests"
+    )
+)]
+fn replace_file_with_rollback(target: &Path, new_file: &Path) -> Result<()> {
+    let backup = backup_path(target);
+    let _ = fs::remove_file(&backup);
+
+    fs::rename(target, &backup)
+        .with_context(|| format!("backing up {} to {}", target.display(), backup.display()))?;
+
+    let install_res = fs::rename(new_file, target).or_else(|_| {
+        fs::copy(new_file, target)
+            .map(|_| ())
+            .with_context(|| format!("copying {} to {}", new_file.display(), target.display()))
+    });
+
+    if let Err(err) = install_res {
+        let _ = fs::rename(&backup, target);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Silently removes a leftover `.old` binary from a previous in-place update.
+pub fn clean_up_previous() {
+    if let Ok(exe) = std::env::current_exe() {
+        clean_up_previous_for(&exe);
+    }
+}
+
+fn clean_up_previous_for(exe: &Path) {
+    let _ = fs::remove_file(backup_path(exe));
+}
+
 /// Spawns the updated binary cleanly; the caller then exits.
 ///
 /// # Errors
@@ -574,7 +734,7 @@ fn apply_appimage(
 pub fn relaunch(kind: &InstallKind) -> Result<()> {
     let program = match kind {
         InstallKind::Archive => installed_binary()?,
-        InstallKind::AppImage(path) => path.clone(),
+        InstallKind::AppImage(path) | InstallKind::WindowsZip(path) => path.clone(),
         InstallKind::Source => bail!("nothing to relaunch for source builds"),
     };
     Command::new(&program)
@@ -589,6 +749,7 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
@@ -596,6 +757,7 @@ mod tests {
         let v = tag.trim_start_matches('v');
         let archive = format!("hmtl-{v}-x86_64.tar.gz");
         let appimage = format!("hmtl-{v}-x86_64.AppImage");
+        let windows_zip = format!("hmtl-{v}-x86_64-windows.zip");
         let mut assets = vec![
             AssetJson {
                 name: archive.clone(),
@@ -610,6 +772,11 @@ mod tests {
                 browser_download_url: format!("{PINNED_DOWNLOAD_PREFIX}{tag}/{appimage}"),
                 digest: None,
             },
+            AssetJson {
+                name: windows_zip.clone(),
+                browser_download_url: format!("{PINNED_DOWNLOAD_PREFIX}{tag}/{windows_zip}"),
+                digest: None,
+            },
         ];
         if with_sig {
             assets.push(AssetJson {
@@ -620,6 +787,11 @@ mod tests {
             assets.push(AssetJson {
                 name: format!("{appimage}.sig"),
                 browser_download_url: format!("{PINNED_DOWNLOAD_PREFIX}{tag}/{appimage}.sig"),
+                digest: None,
+            });
+            assets.push(AssetJson {
+                name: format!("{windows_zip}.sig"),
+                browser_download_url: format!("{PINNED_DOWNLOAD_PREFIX}{tag}/{windows_zip}.sig"),
                 digest: None,
             });
         }
@@ -663,6 +835,16 @@ mod tests {
         .expect("AppImage update should be picked");
         assert_eq!(app.asset_name, "hmtl-0.2.0-x86_64.AppImage");
         assert!(app.sig_url.ends_with(".AppImage.sig"));
+
+        let win = pick_update(
+            &release("v0.2.0", true),
+            &InstallKind::WindowsZip(PathBuf::from(r"C:\Programs\hmtl\hmtl.exe")),
+            "0.1.0",
+            false,
+        )
+        .expect("Windows zip update should be picked");
+        assert_eq!(win.asset_name, "hmtl-0.2.0-x86_64-windows.zip");
+        assert!(win.sig_url.ends_with("-windows.zip.sig"));
     }
 
     #[test]
@@ -719,6 +901,7 @@ mod tests {
         assert_eq!(progress.format_progress(), "35 % · 3.5 / 10.0 MB");
     }
 
+    #[cfg(unix)]
     #[test]
     fn find_bundle_rejects_symlinks_and_finds_regular_bundle() {
         let dir = tempdir().unwrap();
@@ -755,5 +938,49 @@ mod tests {
         assert!(verify_ed25519(&tampered, sig.as_ref(), &pubkey).is_err());
 
         assert!(verify_ed25519(payload, &sig.as_ref()[..63], &pubkey).is_err());
+    }
+
+    #[test]
+    fn is_cargo_build_exe_detects_target_dirs() {
+        assert!(is_cargo_build_exe(Path::new(
+            r"C:\Projects\hmtl\target\debug\hmtl.exe"
+        )));
+        assert!(is_cargo_build_exe(Path::new(
+            r"C:\Projects\hmtl\target\release\hmtl.exe"
+        )));
+        assert!(!is_cargo_build_exe(Path::new(
+            r"C:\Users\alice\AppData\Local\Programs\hmtl\hmtl.exe"
+        )));
+    }
+
+    #[test]
+    fn replace_file_with_rollback_succeeds_and_rolls_back_on_error() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("hmtl.exe");
+        let new_file = dir.path().join("new_hmtl.exe");
+        fs::write(&target, b"old-binary").unwrap();
+        fs::write(&new_file, b"new-binary").unwrap();
+
+        replace_file_with_rollback(&target, &new_file).expect("replacement should succeed");
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        assert!(backup_path(&target).exists());
+
+        clean_up_previous_for(&target);
+        assert!(!backup_path(&target).exists());
+
+        // Missing new_file triggers rollback of target from .old.
+        let missing = dir.path().join("missing.exe");
+        assert!(replace_file_with_rollback(&target, &missing).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+    }
+
+    #[test]
+    fn find_windows_exe_checks_direct_and_nested_dir() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("hmtl-0.2.0-x86_64-windows");
+        fs::create_dir_all(&nested).unwrap();
+        let exe = nested.join("hmtl.exe");
+        fs::write(&exe, b"mz").unwrap();
+        assert_eq!(find_windows_exe(dir.path()), Some(exe));
     }
 }

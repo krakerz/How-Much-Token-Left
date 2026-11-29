@@ -13,6 +13,10 @@ const VIEWBOX: f32 = 24.0;
     )
 )]
 const TRAY_SIZE: usize = 24;
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "used by Linux StatusNotifierItem tray and tests")
+)]
 const TRAY_SIZES: [usize; 3] = [22, 32, 48];
 const TRAY_BG_RGB: (f32, f32, f32) = (24.0, 24.0, 27.0); // #18181b
 const TRAY_BG_ALPHA: f32 = 217.0 / 255.0; // ~85%
@@ -157,6 +161,10 @@ pub fn tray_icon_pixmap(status: TrayStatus) -> Vec<u8> {
 /// Renders standard-size (`22`, `32`, `48`) straight (non-premultiplied) ARGB32
 /// Lucide `gauge` icons tinted by `status` for `StatusNotifierItem`.
 #[must_use]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "used by Linux StatusNotifierItem tray and tests")
+)]
 pub fn tray_icon_pixmaps(status: TrayStatus) -> Vec<(i32, i32, Vec<u8>)> {
     TRAY_SIZES
         .into_iter()
@@ -167,7 +175,31 @@ pub fn tray_icon_pixmaps(status: TrayStatus) -> Vec<(i32, i32, Vec<u8>)> {
         .collect()
 }
 
+/// Renders a `size`x`size` straight (non-premultiplied) RGBA8 Lucide `gauge` icon
+/// tinted by `status` for Windows tray icons.
+#[must_use]
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(
+        dead_code,
+        reason = "used by Windows system tray integration and tests"
+    )
+)]
+pub fn tray_icon_rgba(status: TrayStatus, size: usize) -> Vec<u8> {
+    render_tray_pixels(status, size, PixelOrder::Rgba)
+}
+
+#[derive(Clone, Copy)]
+enum PixelOrder {
+    Argb,
+    Rgba,
+}
+
 fn render_tray_pixmap(status: TrayStatus, size: usize) -> Vec<u8> {
+    render_tray_pixels(status, size, PixelOrder::Argb)
+}
+
+fn render_tray_pixels(status: TrayStatus, size: usize, order: PixelOrder) -> Vec<u8> {
     let (r, g, b) = status.rgb();
     let fg_rgb = (r as f32, g as f32, b as f32);
     let mut buf = Vec::with_capacity(size * size * 4);
@@ -191,7 +223,7 @@ fn render_tray_pixmap(status: TrayStatus, size: usize) -> Vec<u8> {
             if a == 0 || out_a <= 0.0 {
                 buf.extend_from_slice(&[0, 0, 0, 0]);
             } else {
-                // Straight (non-premultiplied) ARGB32 per StatusNotifierItem spec.
+                // Straight (non-premultiplied) channels per StatusNotifierItem / Win32 icon specs.
                 let inv_a = 1.0 / out_a;
                 let bg_contrib = bg_a * (1.0 - fg_a);
                 let out_r = ((fg_rgb.0 * fg_a + TRAY_BG_RGB.0 * bg_contrib) * inv_a)
@@ -203,7 +235,10 @@ fn render_tray_pixmap(status: TrayStatus, size: usize) -> Vec<u8> {
                 let out_b = ((fg_rgb.2 * fg_a + TRAY_BG_RGB.2 * bg_contrib) * inv_a)
                     .round()
                     .clamp(0.0, 255.0) as u8;
-                buf.extend_from_slice(&[a, out_r, out_g, out_b]);
+                match order {
+                    PixelOrder::Argb => buf.extend_from_slice(&[a, out_r, out_g, out_b]),
+                    PixelOrder::Rgba => buf.extend_from_slice(&[out_r, out_g, out_b, a]),
+                }
             }
         }
     }
@@ -289,6 +324,29 @@ mod tests {
                     "expected full-alpha stroke for {status:?} at {w}x{h}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tray_icon_rgba_produces_straight_rgba8() {
+        for status in [
+            TrayStatus::Ok,
+            TrayStatus::Warning,
+            TrayStatus::Critical,
+            TrayStatus::Idle,
+        ] {
+            let bytes = tray_icon_rgba(status, 32);
+            assert_eq!(bytes.len(), 32 * 32 * 4);
+            let chunks = bytes.as_chunks::<4>().0;
+            assert!(
+                chunks.contains(&[24, 24, 27, 217]),
+                "expected straight RGBA8 backing for {status:?}"
+            );
+            let (r, g, b) = status.rgb();
+            assert!(
+                chunks.contains(&[r, g, b, 255]),
+                "expected full-alpha RGBA8 stroke for {status:?}"
+            );
         }
     }
 }

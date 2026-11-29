@@ -25,15 +25,20 @@ impl Provider for OpencodeProvider {
     }
 
     fn session_dirs(&self, _sandbox: &Path) -> Vec<PathBuf> {
-        let Some(home) = home_dir() else {
-            return Vec::new();
-        };
-        vec![
-            home.join(".local")
-                .join("share")
-                .join("opencode")
-                .join("storage"),
-        ]
+        let mut dirs = Vec::new();
+        if let Some(home) = home_dir() {
+            dirs.push(
+                home.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("storage"),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(local) = crate::config::cache_base_dir() {
+            dirs.push(local.join("opencode").join("storage"));
+        }
+        dirs
     }
 
     fn build_command(&self, binary: PathBuf) -> PtyCommand {

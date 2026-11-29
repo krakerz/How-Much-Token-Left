@@ -1,0 +1,20 @@
+hmtl — How Much Token Left (Windows)
+=====================================
+
+Install:
+  Unzip this archive anywhere (for example, %LOCALAPPDATA%\Programs\hmtl\).
+
+Run:
+  Double-click hmtl.exe (GUI + system tray)
+  hmtl.exe --tray     (start minimized to tray)
+  hmtl.exe --cli      (terminal summary)
+
+Configuration (optional, created when saving Settings):
+  %APPDATA%\hmtl\config.toml
+
+Updates:
+  When a new GitHub release is published, hmtl checks automatically at startup
+  (or via Settings -> Check now) and updates hmtl.exe in place.
+
+Project:
+  https://github.com/krakerz/How-Much-Token-Left

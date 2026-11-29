@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-11-29
+
+### Added
+- Windows support: `%APPDATA%` / `%LOCALAPPDATA%` / `%USERPROFILE%` path resolution, ConPTY `.cmd`/`.bat`/`.ps1` wrapper execution, and Windows CLI agent binary probing (`%USERPROFILE%\.local\bin`, `%APPDATA%\npm`, `%USERPROFILE%\.bun\bin`, `%LOCALAPPDATA%\Programs\<name>`, `%USERPROFILE%\scoop\shims`, `%USERPROFILE%\.cargo\bin`)
+- Windows GUI subsystem (`windows_subsystem = "windows"`) with parent-console attachment for CLI modes (`--cli`, `--json`, `--waybar`)
+- Windows system tray integration (`tray-icon`) with RGBA8 Lucide gauge icon, live tooltip/menu, and minimize-to-tray support
+- Windows portable zip (`hmtl-<version>-x86_64-windows.zip`) CI build and Ed25519-verified in-place self-update with `.old` rollback cleanup
+
 ## [0.1.1] — 2026-11-28
 
 ### Fixed

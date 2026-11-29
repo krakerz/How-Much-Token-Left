@@ -18,27 +18,48 @@ const COMPLETE_DRAIN_DELAY: Duration = Duration::from_millis(400);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXIT_SEQUENCE_GAP: Duration = Duration::from_millis(100);
 
-/// Returns the sandbox working directory (`$XDG_CACHE_HOME/hmtl/sandbox`
-/// or `$HOME/.cache/hmtl/sandbox`), creating it if needed.
+/// Returns the sandbox working directory (`%LOCALAPPDATA%\hmtl\sandbox` on
+/// Windows, `$XDG_CACHE_HOME/hmtl/sandbox` or `$HOME/.cache/hmtl/sandbox` on
+/// Unix), creating it if needed.
 ///
 /// # Errors
 ///
-/// Returns an error if neither `XDG_CACHE_HOME` nor `HOME` is set, or if
-/// creating the directory fails.
+/// Returns an error if no platform cache or home environment variable is set,
+/// or if creating the directory fails.
 pub fn sandbox_dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .context("neither XDG_CACHE_HOME nor HOME is set")?;
-            PathBuf::from(home).join(".cache")
-        }
-    };
-    let dir = base.join("hmtl").join("sandbox");
+    let dir = crate::config::cache_base_dir()?
+        .join("hmtl")
+        .join("sandbox");
     fs::create_dir_all(&dir)
         .with_context(|| format!("creating sandbox directory {}", dir.display()))?;
     Ok(dir)
+}
+
+fn prepare_pty_program(
+    program: &Path,
+    args: &[String],
+    is_windows: bool,
+) -> (PathBuf, Vec<String>) {
+    if is_windows && let Some(ext) = program.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
+            let mut wrapped = Vec::with_capacity(args.len() + 2);
+            wrapped.push("/C".to_owned());
+            wrapped.push(program.to_string_lossy().into_owned());
+            wrapped.extend(args.iter().cloned());
+            return (PathBuf::from("cmd.exe"), wrapped);
+        }
+        if ext.eq_ignore_ascii_case("ps1") {
+            let mut wrapped = Vec::with_capacity(args.len() + 5);
+            wrapped.push("-NoProfile".to_owned());
+            wrapped.push("-ExecutionPolicy".to_owned());
+            wrapped.push("Bypass".to_owned());
+            wrapped.push("-File".to_owned());
+            wrapped.push(program.to_string_lossy().into_owned());
+            wrapped.extend(args.iter().cloned());
+            return (PathBuf::from("powershell.exe"), wrapped);
+        }
+    }
+    (program.to_path_buf(), args.to_vec())
 }
 
 /// Command specification for probing an interactive CLI in a PTY.
@@ -95,8 +116,9 @@ pub fn run_pty_probe(
         })
         .context("opening PTY")?;
 
-    let mut builder = CommandBuilder::new(&cmd.program);
-    builder.args(&cmd.args);
+    let (program, args) = prepare_pty_program(&cmd.program, &cmd.args, cfg!(target_os = "windows"));
+    let mut builder = CommandBuilder::new(&program);
+    builder.args(&args);
     builder.cwd(cwd);
     builder.env("TERM", "xterm-256color");
     for key in &cmd.env_remove {
@@ -380,5 +402,41 @@ mod tests {
             "expected 'used 42%' in screen lines: {:?}",
             result.screen_lines
         );
+    }
+
+    #[test]
+    fn prepare_pty_program_wraps_windows_scripts_and_passes_through_others() {
+        let args = vec!["--flag".to_owned(), "val".to_owned()];
+
+        let (prog, out_args) = prepare_pty_program(Path::new(r"C:\npm\claude.CMD"), &args, true);
+        assert_eq!(prog, PathBuf::from("cmd.exe"));
+        assert_eq!(out_args, vec!["/C", r"C:\npm\claude.CMD", "--flag", "val"]);
+
+        let (prog, out_args) = prepare_pty_program(Path::new(r"C:\bin\tool.bat"), &args, true);
+        assert_eq!(prog, PathBuf::from("cmd.exe"));
+        assert_eq!(out_args, vec!["/C", r"C:\bin\tool.bat", "--flag", "val"]);
+
+        let (prog, out_args) = prepare_pty_program(Path::new(r"C:\bin\tool.PS1"), &args, true);
+        assert_eq!(prog, PathBuf::from("powershell.exe"));
+        assert_eq!(
+            out_args,
+            vec![
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"C:\bin\tool.PS1",
+                "--flag",
+                "val"
+            ]
+        );
+
+        let (prog, out_args) = prepare_pty_program(Path::new(r"C:\bin\claude.exe"), &args, true);
+        assert_eq!(prog, PathBuf::from(r"C:\bin\claude.exe"));
+        assert_eq!(out_args, args);
+
+        let (prog, out_args) = prepare_pty_program(Path::new("/usr/bin/claude.cmd"), &args, false);
+        assert_eq!(prog, PathBuf::from("/usr/bin/claude.cmd"));
+        assert_eq!(out_args, args);
     }
 }

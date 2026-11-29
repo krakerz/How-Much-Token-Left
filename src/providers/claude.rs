@@ -26,7 +26,9 @@ impl Provider for ClaudeProvider {
         let Some(home) = home_dir() else {
             return Vec::new();
         };
-        let slug = sandbox.to_string_lossy().replace(['/', '.', '_'], "-");
+        let slug = sandbox
+            .to_string_lossy()
+            .replace(['/', '\\', ':', '.', '_'], "-");
         vec![home.join(".claude").join("projects").join(slug)]
     }
 
@@ -219,6 +221,17 @@ mod tests {
         assert_eq!(
             dirs[0].file_name().and_then(|n| n.to_str()),
             Some("-home-user--cache-hmtl-sandbox")
+        );
+    }
+
+    #[test]
+    fn session_dirs_replaces_windows_separators_and_colons() {
+        let dirs =
+            ClaudeProvider.session_dirs(Path::new(r"C:\Users\alice\AppData\Local\hmtl\sandbox"));
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(
+            dirs[0].file_name().and_then(|n| n.to_str()),
+            Some("C--Users-alice-AppData-Local-hmtl-sandbox")
         );
     }
 }

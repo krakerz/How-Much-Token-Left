@@ -48,9 +48,21 @@ pub trait Provider: Sync {
     /// Executable name searched on `PATH`.
     fn binary_name(&self) -> &'static str;
 
-    /// Locates the provider binary on `PATH`, if installed.
+    /// Locates the provider binary on `PATH` (or standard Windows install dirs), if installed.
     fn detect(&self) -> Option<PathBuf> {
-        which::which(self.binary_name()).ok()
+        let name = self.binary_name();
+        if let Ok(path) = which::which(name) {
+            return Some(path);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let dirs = windows_candidate_dirs(name);
+            resolve_windows_candidate(name, &dirs)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
     }
 
     /// Directories where the provider writes ephemeral session files.
@@ -171,11 +183,53 @@ fn make_provider(id: ProviderId) -> Box<dyn Provider + Send> {
     }
 }
 
-/// Returns the user's home directory from `$HOME`, if set and non-empty.
+/// Returns the user's home directory using platform-appropriate environment variables.
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    crate::config::home_dir()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_candidate_dirs(name: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let userprofile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(profile) = &userprofile {
+        dirs.push(profile.join(".local").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(profile) = &userprofile {
+        dirs.push(profile.join(".bun").join("bin"));
+    }
+    if let Some(localappdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(localappdata).join("Programs").join(name));
+    }
+    if let Some(profile) = &userprofile {
+        dirs.push(profile.join("scoop").join("shims"));
+        dirs.push(profile.join(".cargo").join("bin"));
+    }
+    dirs
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(
+        dead_code,
+        reason = "used by Windows provider binary detection and tests"
+    )
+)]
+fn resolve_windows_candidate(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        for ext in ["exe", "cmd"] {
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Extracts a percentage value and whether it represents used or remaining quota.
@@ -268,4 +322,38 @@ pub(crate) fn find_nearby_reset(lines: &[String], idx: usize, lookahead: usize) 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_windows_candidate_prefers_exe_over_cmd_and_skips_missing() {
+        let dir1 = tempdir().unwrap();
+        let dir2 = tempdir().unwrap();
+        let dirs = vec![dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+
+        assert_eq!(resolve_windows_candidate("claude", &dirs), None);
+
+        let cmd_in_dir1 = dir1.path().join("claude.cmd");
+        let exe_in_dir2 = dir2.path().join("claude.exe");
+        fs::write(&cmd_in_dir1, b"@echo off\n").unwrap();
+        fs::write(&exe_in_dir2, b"mz").unwrap();
+        // dir1 has priority over dir2, so cmd in dir1 wins when dir1 has no .exe.
+        assert_eq!(
+            resolve_windows_candidate("claude", &dirs),
+            Some(cmd_in_dir1)
+        );
+
+        let exe_in_dir1 = dir1.path().join("claude.exe");
+        fs::write(&exe_in_dir1, b"mz").unwrap();
+        // Within dir1, .exe takes priority over .cmd.
+        assert_eq!(
+            resolve_windows_candidate("claude", &dirs),
+            Some(exe_in_dir1)
+        );
+    }
 }

@@ -1,5 +1,6 @@
 //! Configuration loading, clamping, and atomic persistence.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -68,23 +69,132 @@ impl Default for Config {
     }
 }
 
-/// Returns the default configuration file path (`$XDG_CONFIG_HOME/hmtl/config.toml`
-/// or `$HOME/.config/hmtl/config.toml`).
+fn non_empty_os(val: Option<&OsStr>) -> Option<PathBuf> {
+    val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_home_dir(
+    userprofile: Option<&OsStr>,
+    home: Option<&OsStr>,
+    homedrive: Option<&OsStr>,
+    homepath: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if is_windows {
+        if let Some(dir) = non_empty_os(userprofile) {
+            return Some(dir);
+        }
+        if let Some(dir) = non_empty_os(home) {
+            return Some(dir);
+        }
+        if let (Some(drive), Some(path)) = (
+            homedrive.filter(|v| !v.is_empty()),
+            homepath.filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive.to_os_string();
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        None
+    } else {
+        non_empty_os(home)
+    }
+}
+
+fn resolve_config_base_dir(
+    appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if is_windows {
+        if let Some(dir) = non_empty_os(appdata) {
+            return Some(dir);
+        }
+        if let Some(profile) = non_empty_os(userprofile) {
+            return Some(profile.join("AppData").join("Roaming"));
+        }
+    }
+    if let Some(dir) = non_empty_os(xdg_config_home) {
+        return Some(dir);
+    }
+    non_empty_os(home).map(|h| h.join(".config"))
+}
+
+fn resolve_cache_base_dir(
+    localappdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if is_windows {
+        if let Some(dir) = non_empty_os(localappdata) {
+            return Some(dir);
+        }
+        if let Some(profile) = non_empty_os(userprofile) {
+            return Some(profile.join("AppData").join("Local"));
+        }
+    }
+    if let Some(dir) = non_empty_os(xdg_cache_home) {
+        return Some(dir);
+    }
+    non_empty_os(home).map(|h| h.join(".cache"))
+}
+
+/// Returns the user's home directory using platform-appropriate environment variables.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    resolve_home_dir(
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("HOMEDRIVE").as_deref(),
+        std::env::var_os("HOMEPATH").as_deref(),
+        cfg!(target_os = "windows"),
+    )
+}
+
+/// Returns the platform base directory for application configuration.
 ///
 /// # Errors
 ///
-/// Returns an error if neither `XDG_CONFIG_HOME` nor `HOME` is set.
+/// Returns an error if no platform config or home environment variable is set.
+pub(crate) fn config_base_dir() -> Result<PathBuf> {
+    resolve_config_base_dir(
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cfg!(target_os = "windows"),
+    )
+    .context("cannot determine config directory: no APPDATA, XDG_CONFIG_HOME, or HOME set")
+}
+
+/// Returns the platform base directory for application cache files.
+///
+/// # Errors
+///
+/// Returns an error if no platform cache or home environment variable is set.
+pub(crate) fn cache_base_dir() -> Result<PathBuf> {
+    resolve_cache_base_dir(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cfg!(target_os = "windows"),
+    )
+    .context("cannot determine cache directory: no LOCALAPPDATA, XDG_CACHE_HOME, or HOME set")
+}
+
+/// Returns the default configuration file path (`%APPDATA%\hmtl\config.toml` on
+/// Windows, `$XDG_CONFIG_HOME/hmtl/config.toml` or `$HOME/.config/hmtl/config.toml`
+/// on Unix).
+///
+/// # Errors
+///
+/// Returns an error if no platform config or home environment variable is set.
 pub fn default_config_path() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .context("neither XDG_CONFIG_HOME nor HOME is set")?;
-            PathBuf::from(home).join(".config")
-        }
-    };
-    Ok(base.join("hmtl").join("config.toml"))
+    Ok(config_base_dir()?.join("hmtl").join("config.toml"))
 }
 
 impl Config {
@@ -235,5 +345,104 @@ mod tests {
         fs::write(&path, "refresh_seconds = [not a number").unwrap();
 
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn resolve_home_dir_windows_and_unix() {
+        assert_eq!(
+            resolve_home_dir(
+                Some(OsStr::new("C:\\Users\\alice")),
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:")),
+                Some(OsStr::new("\\Users\\bob")),
+                true,
+            ),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            resolve_home_dir(
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\msys64\\home\\alice")),
+                None,
+                None,
+                true,
+            ),
+            Some(PathBuf::from("C:\\msys64\\home\\alice"))
+        );
+        assert_eq!(
+            resolve_home_dir(
+                None,
+                None,
+                Some(OsStr::new("D:")),
+                Some(OsStr::new("\\Users\\alice")),
+                true,
+            ),
+            Some(PathBuf::from("D:\\Users\\alice"))
+        );
+        assert_eq!(
+            resolve_home_dir(
+                Some(OsStr::new("C:\\Users\\alice")),
+                Some(OsStr::new("/home/alice")),
+                None,
+                None,
+                false,
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+    }
+
+    #[test]
+    fn resolve_config_and_cache_base_dirs_windows_and_unix() {
+        assert_eq!(
+            resolve_config_base_dir(
+                Some(OsStr::new("C:\\Users\\alice\\AppData\\Roaming")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                None,
+                None,
+                true,
+            ),
+            Some(PathBuf::from("C:\\Users\\alice\\AppData\\Roaming"))
+        );
+        assert_eq!(
+            resolve_config_base_dir(None, Some(OsStr::new("C:\\Users\\alice")), None, None, true,),
+            Some(
+                PathBuf::from("C:\\Users\\alice")
+                    .join("AppData")
+                    .join("Roaming")
+            )
+        );
+        assert_eq!(
+            resolve_config_base_dir(
+                None,
+                None,
+                Some(OsStr::new("/xdg/cfg")),
+                Some(OsStr::new("/home/alice")),
+                false,
+            ),
+            Some(PathBuf::from("/xdg/cfg"))
+        );
+
+        assert_eq!(
+            resolve_cache_base_dir(
+                Some(OsStr::new("C:\\Users\\alice\\AppData\\Local")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                None,
+                None,
+                true,
+            ),
+            Some(PathBuf::from("C:\\Users\\alice\\AppData\\Local"))
+        );
+        assert_eq!(
+            resolve_cache_base_dir(None, Some(OsStr::new("C:\\Users\\alice")), None, None, true,),
+            Some(
+                PathBuf::from("C:\\Users\\alice")
+                    .join("AppData")
+                    .join("Local")
+            )
+        );
+        assert_eq!(
+            resolve_cache_base_dir(None, None, None, Some(OsStr::new("/home/alice")), false),
+            Some(PathBuf::from("/home/alice/.cache"))
+        );
     }
 }
