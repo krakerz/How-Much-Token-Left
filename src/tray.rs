@@ -10,8 +10,8 @@ use anyhow::Result;
 
 use crate::cache;
 use crate::config::{Config, MIN_REFRESH_SECONDS, MIN_TIMEOUT_SECONDS};
-use crate::icons::TrayStatus;
-use crate::model::QuotaSnapshot;
+use crate::icons::{TrayStatus, WindowBadgeKind};
+use crate::model::{ProviderId, QuotaSnapshot};
 use crate::providers;
 
 /// Commands sent from the system tray menu or click action to the tray host loop.
@@ -22,6 +22,18 @@ pub enum TrayCommand {
     ShowWindow,
     RefreshNow,
     Quit,
+}
+
+/// Maps a single window's used percentage to a [`TrayStatus`] color.
+#[must_use]
+pub fn status_for_pct(used_pct: f32) -> TrayStatus {
+    if used_pct >= 80.0 {
+        TrayStatus::Critical
+    } else if used_pct >= 50.0 {
+        TrayStatus::Warning
+    } else {
+        TrayStatus::Ok
+    }
 }
 
 /// Computes the aggregate [`TrayStatus`] from a [`QuotaSnapshot`].
@@ -35,11 +47,80 @@ pub fn tray_status(snapshot: &QuotaSnapshot) -> TrayStatus {
     }
 
     match max_used {
-        Some(pct) if pct >= 80.0 => TrayStatus::Critical,
-        Some(pct) if pct >= 50.0 => TrayStatus::Warning,
-        Some(_) => TrayStatus::Ok,
+        Some(pct) => status_for_pct(pct),
         None => TrayStatus::Idle,
     }
+}
+
+/// Icon rendered alongside a tray quota menu entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuIcon {
+    Provider(ProviderId),
+    WindowBadge(WindowBadgeKind, TrayStatus),
+}
+
+/// Structured row displayed in the system tray popup menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuEntry {
+    pub label: String,
+    pub icon: Option<TrayMenuIcon>,
+}
+
+fn format_indented_pct(used_pct: f32) -> String {
+    let pct = format!("{used_pct:.0}%");
+    let pad = 4_usize.saturating_sub(pct.len());
+    format!("\u{00A0}\u{00A0}{}{pct}", "\u{00A0}".repeat(pad))
+}
+
+/// Builds compact icon-backed tray menu entries: one provider header row followed
+/// by indented window rows with color-coded `5h` / `Wk` badge icons.
+#[must_use]
+pub fn tray_menu_entries(snapshot: &QuotaSnapshot) -> Vec<TrayMenuEntry> {
+    let mut entries = Vec::new();
+    for report in &snapshot.reports {
+        if !report.installed {
+            continue;
+        }
+        let name = report.provider.display_name();
+        if !report.windows.is_empty() {
+            entries.push(TrayMenuEntry {
+                label: name.to_owned(),
+                icon: Some(TrayMenuIcon::Provider(report.provider)),
+            });
+            for win in &report.windows {
+                let kind = WindowBadgeKind::from_label(&win.label);
+                let status = status_for_pct(win.used_pct);
+                let pct_str = format_indented_pct(win.used_pct);
+                let label = if matches!(kind, WindowBadgeKind::Other) {
+                    format!("{pct_str} · {}", win.label)
+                } else {
+                    pct_str
+                };
+                entries.push(TrayMenuEntry {
+                    label,
+                    icon: Some(TrayMenuIcon::WindowBadge(kind, status)),
+                });
+            }
+        } else if report.error.is_some() {
+            entries.push(TrayMenuEntry {
+                label: format!("{name} · error"),
+                icon: Some(TrayMenuIcon::Provider(report.provider)),
+            });
+        } else {
+            entries.push(TrayMenuEntry {
+                label: format!("{name} · no data"),
+                icon: Some(TrayMenuIcon::Provider(report.provider)),
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        entries.push(TrayMenuEntry {
+            label: "No quota data yet".to_owned(),
+            icon: None,
+        });
+    }
+    entries
 }
 
 /// Formats per-provider summary lines for the tray tooltip and info menu items.
@@ -77,12 +158,16 @@ mod platform {
 
     use ksni::blocking::TrayMethods;
 
-    use super::{TrayCommand, tray_status, tray_summary_lines};
+    use super::{TrayCommand, TrayMenuIcon, tray_menu_entries, tray_status, tray_summary_lines};
     use crate::icons;
     use crate::model::QuotaSnapshot;
 
     struct HmtlTray {
         snapshot: QuotaSnapshot,
+        /// Toggled on each update so `ksni` emits `LayoutUpdated` instead of
+        /// `ItemsPropertiesUpdated`, preventing `libdbusmenu-gtk` from dropping
+        /// `icon-data` when a row's percentage label changes.
+        layout_flip: bool,
         tx: mpsc::Sender<TrayCommand>,
         repaint: Arc<dyn Fn() + Send + Sync>,
     }
@@ -124,12 +209,27 @@ mod platform {
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
 
-            let mut items: Vec<ksni::MenuItem<Self>> = tray_summary_lines(&self.snapshot)
+            let mut items: Vec<ksni::MenuItem<Self>> = tray_menu_entries(&self.snapshot)
                 .into_iter()
-                .map(|label| {
+                .map(|entry| {
+                    let icon_data = match entry.icon {
+                        Some(TrayMenuIcon::Provider(provider)) => {
+                            icons::provider_menu_icon_png(provider)
+                        }
+                        Some(TrayMenuIcon::WindowBadge(kind, status)) => {
+                            icons::window_badge_icon_png(kind, status)
+                        }
+                        None => Vec::new(),
+                    };
+                    let enabled = entry.icon.is_some();
                     StandardItem {
-                        label,
-                        enabled: false,
+                        label: entry.label,
+                        enabled,
+                        icon_data,
+                        activate: Box::new(|this: &mut Self| {
+                            let _ = this.tx.send(TrayCommand::ToggleWindow);
+                            (this.repaint)();
+                        }),
                         ..Default::default()
                     }
                     .into()
@@ -170,6 +270,15 @@ mod platform {
                 }
                 .into(),
             );
+            if self.layout_flip {
+                items.push(
+                    StandardItem {
+                        visible: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items
         }
     }
@@ -184,6 +293,7 @@ mod platform {
         pub fn update(&self, snapshot: QuotaSnapshot) {
             let _ = self.inner.update(|tray| {
                 tray.snapshot = snapshot;
+                tray.layout_flip = !tray.layout_flip;
             });
         }
     }
@@ -195,6 +305,7 @@ mod platform {
     ) -> Option<TrayHandle> {
         let tray = HmtlTray {
             snapshot,
+            layout_flip: false,
             tx,
             repaint: Arc::new(repaint),
         };
@@ -214,13 +325,15 @@ mod platform {
     use std::thread;
     use std::time::Duration;
 
-    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{
+        Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    };
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
 
-    use super::{TrayCommand, tray_status, tray_summary_lines};
+    use super::{TrayCommand, TrayMenuIcon, tray_menu_entries, tray_status, tray_summary_lines};
     use crate::icons;
     use crate::model::QuotaSnapshot;
 
@@ -237,6 +350,7 @@ mod platform {
     }
 
     struct MenuIds {
+        info_items: Vec<MenuId>,
         toggle: MenuId,
         refresh: MenuId,
         quit: MenuId,
@@ -244,8 +358,25 @@ mod platform {
 
     fn build_tray_menu(snapshot: &QuotaSnapshot) -> Result<(Menu, MenuIds), String> {
         let menu = Menu::new();
-        for line in tray_summary_lines(snapshot) {
-            let item = MenuItem::new(line, false, None);
+        let mut info_items = Vec::new();
+        let size = icons::MENU_ICON_SIZE as u32;
+        for entry in tray_menu_entries(snapshot) {
+            let menu_icon = match entry.icon {
+                Some(TrayMenuIcon::Provider(provider)) => {
+                    let rgba = icons::provider_menu_icon_rgba(provider);
+                    MenuIcon::from_rgba(rgba, size, size).ok()
+                }
+                Some(TrayMenuIcon::WindowBadge(kind, status)) => {
+                    let rgba = icons::window_badge_icon_rgba(kind, status);
+                    MenuIcon::from_rgba(rgba, size, size).ok()
+                }
+                None => None,
+            };
+            let enabled = entry.icon.is_some();
+            let item = IconMenuItem::new(entry.label, enabled, menu_icon, None);
+            if enabled {
+                info_items.push(item.id().clone());
+            }
             menu.append(&item).map_err(|e| e.to_string())?;
         }
         menu.append(&PredefinedMenuItem::separator())
@@ -256,6 +387,7 @@ mod platform {
         let quit_item = MenuItem::new("Quit", true, None);
 
         let ids = MenuIds {
+            info_items,
             toggle: toggle_item.id().clone(),
             refresh: refresh_item.id().clone(),
             quit: quit_item.id().clone(),
@@ -347,7 +479,7 @@ mod platform {
                 }
 
                 while let Ok(event) = menu_rx.try_recv() {
-                    if event.id == ids.toggle {
+                    if event.id == ids.toggle || ids.info_items.contains(&event.id) {
                         let _ = tx.send(TrayCommand::ToggleWindow);
                         repaint();
                     } else if event.id == ids.refresh {
@@ -732,6 +864,75 @@ mod tests {
             vec![
                 "Claude: 5h 38% used · wk 53% used",
                 "Codex: error (timed out)",
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_menu_entries_group_provider_and_colored_window_badges() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let snap = make_snapshot(vec![
+            QuotaReport {
+                provider: ProviderId::Claude,
+                installed: true,
+                windows: vec![
+                    QuotaWindow::from_used("5h", 0.0, None, None),
+                    QuotaWindow::from_used("weekly", 100.0, None, None),
+                ],
+                fetched_at: now,
+                error: None,
+            },
+            QuotaReport {
+                provider: ProviderId::Agy,
+                installed: true,
+                windows: vec![
+                    QuotaWindow::from_used("5h", 50.0, None, None),
+                    QuotaWindow::from_used("weekly", 15.0, None, None),
+                ],
+                fetched_at: now,
+                error: None,
+            },
+        ]);
+
+        assert_eq!(
+            tray_menu_entries(&snap),
+            vec![
+                TrayMenuEntry {
+                    label: "Claude".to_owned(),
+                    icon: Some(TrayMenuIcon::Provider(ProviderId::Claude)),
+                },
+                TrayMenuEntry {
+                    label: "\u{00A0}\u{00A0}\u{00A0}\u{00A0}0%".to_owned(),
+                    icon: Some(TrayMenuIcon::WindowBadge(
+                        WindowBadgeKind::FiveHour,
+                        TrayStatus::Ok,
+                    )),
+                },
+                TrayMenuEntry {
+                    label: "\u{00A0}\u{00A0}100%".to_owned(),
+                    icon: Some(TrayMenuIcon::WindowBadge(
+                        WindowBadgeKind::Weekly,
+                        TrayStatus::Critical,
+                    )),
+                },
+                TrayMenuEntry {
+                    label: "Antigravity".to_owned(),
+                    icon: Some(TrayMenuIcon::Provider(ProviderId::Agy)),
+                },
+                TrayMenuEntry {
+                    label: "\u{00A0}\u{00A0}\u{00A0}50%".to_owned(),
+                    icon: Some(TrayMenuIcon::WindowBadge(
+                        WindowBadgeKind::FiveHour,
+                        TrayStatus::Warning,
+                    )),
+                },
+                TrayMenuEntry {
+                    label: "\u{00A0}\u{00A0}\u{00A0}15%".to_owned(),
+                    icon: Some(TrayMenuIcon::WindowBadge(
+                        WindowBadgeKind::Weekly,
+                        TrayStatus::Ok,
+                    )),
+                },
             ]
         );
     }

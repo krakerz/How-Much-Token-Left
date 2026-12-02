@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-01
+
+### Changed
+- System tray menu now groups each installed provider with its brand icon (Claude starburst, Antigravity 4-color arch, OpenCode mark, OpenAI blossom, Gemini sparkle) and indented per-window rows using color-coded `5h` / `Wk` / `1d` badge icons instead of a single clipped text line
+
+### Fixed
+- Linux Waybar/GTK (`libdbusmenu-gtk`) tray menu dropping `icon-data` and leading spaces when quota percentages update on refresh
+
 ## [0.2.2] — 2026-11-29
 
 ### Added
