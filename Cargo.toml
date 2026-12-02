@@ -1,6 +1,6 @@
 [package]
 name = "hmtl"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "How Much Token Left — quota monitor for CLI coding agents"
 
