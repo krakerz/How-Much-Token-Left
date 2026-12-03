@@ -1,6 +1,6 @@
 [package]
 name = "hmtl"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "How Much Token Left — quota monitor for CLI coding agents"
 
@@ -27,6 +27,7 @@ base64 = "0.22"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.21"

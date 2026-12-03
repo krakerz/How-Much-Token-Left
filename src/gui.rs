@@ -15,6 +15,7 @@ use crate::cache;
 use crate::config::{Config, MIN_REFRESH_SECONDS, MIN_TIMEOUT_SECONDS, Theme};
 use crate::icons;
 use crate::model::{ProviderId, QuotaReport, QuotaSnapshot};
+use crate::notify;
 use crate::providers;
 use crate::update::{self, InstallKind, Progress, UpdateInfo};
 
@@ -177,6 +178,7 @@ impl HmtlApp {
         let (tx, rx) = mpsc::channel();
         let enabled = self.cfg.enabled_providers.clone();
         let timeout = Duration::from_secs(self.cfg.timeout_seconds.max(MIN_TIMEOUT_SECONDS));
+        let notify_resets = self.cfg.notify_weekly_reset;
         let repaint_ctx = ctx.clone();
 
         thread::spawn(move || {
@@ -184,7 +186,7 @@ impl HmtlApp {
             if let Ok(ref snap) = res
                 && let Ok(cache_path) = cache::default_cache_path()
             {
-                let _ = cache::save(&cache_path, snap);
+                let _ = notify::save_and_notify(&cache_path, snap, notify_resets);
             }
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
@@ -352,6 +354,10 @@ impl HmtlApp {
 
                 ui.checkbox(&mut self.cfg.compact_mode, "Compact mode");
                 ui.checkbox(&mut self.cfg.minimize_to_tray, "Minimize to tray on close");
+                ui.checkbox(
+                    &mut self.cfg.notify_weekly_reset,
+                    "Notify when a weekly quota resets",
+                );
 
                 ui.add_space(6.0);
                 ui.label(RichText::new("Updates").strong());
