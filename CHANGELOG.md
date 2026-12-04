@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-03
+
+### Added
+- Desktop notification when a provider's weekly quota resets (toggle in Settings)
+
 ## [0.3.0] — 2026-12-01
 
 ### Changed

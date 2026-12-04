@@ -40,6 +40,10 @@ fn default_check_updates() -> bool {
     true
 }
 
+fn default_notify_weekly_reset() -> bool {
+    true
+}
+
 /// Application configuration persisted as TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +57,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     #[serde(default = "default_check_updates")]
     pub check_updates: bool,
+    #[serde(default = "default_notify_weekly_reset")]
+    pub notify_weekly_reset: bool,
 }
 
 impl Default for Config {
@@ -65,6 +71,7 @@ impl Default for Config {
             compact_mode: false,
             minimize_to_tray: true,
             check_updates: true,
+            notify_weekly_reset: true,
         }
     }
 }
@@ -306,6 +313,7 @@ mod tests {
         assert!(cfg.compact_mode);
         assert!(cfg.minimize_to_tray);
         assert!(cfg.check_updates);
+        assert!(cfg.notify_weekly_reset);
     }
 
     #[test]
@@ -331,6 +339,7 @@ mod tests {
             compact_mode: true,
             minimize_to_tray: false,
             check_updates: false,
+            notify_weekly_reset: false,
         };
 
         cfg.save(&path).expect("save should succeed");

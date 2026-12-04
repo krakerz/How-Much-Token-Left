@@ -12,6 +12,7 @@ mod format;
 mod gui;
 mod icons;
 mod model;
+mod notify;
 mod providers;
 mod pty_probe;
 mod tray;
@@ -157,7 +158,8 @@ fn load_or_probe_snapshot(opts: &RunOptions, cfg: &Config) -> Result<QuotaSnapsh
         &cfg.enabled_providers,
         Duration::from_secs(cfg.timeout_seconds),
     )?;
-    if let Err(err) = cache::save(&cache_path, &snapshot) {
+    let notify = opts.mode == RunMode::Waybar && cfg.notify_weekly_reset;
+    if let Err(err) = notify::save_and_notify(&cache_path, &snapshot, notify) {
         eprintln!("warning: failed to save cache: {err:#}");
     }
     Ok(snapshot)

@@ -14,6 +14,7 @@ How Much Token Left — quota monitor for CLI coding agents.
 - Desktop GUI (`eframe`/`egui`) with per-agent cards, color-coded progress bars, countdown timer, and inline settings
 - System tray integration (`StatusNotifierItem` on Linux, native tray icon on Windows) with status-tinted Lucide gauge icon, live quota tooltip/menu, and minimize-to-tray support
 - CLI table (`--cli`), pretty JSON (`--json`), and single-line Waybar JSON (`--waybar`) output modes
+- Desktop notification when a provider's weekly quota resets (Linux and Windows; toggle with `notify_weekly_reset`)
 - Disk cache (`~/.cache/hmtl/cache.json` on Linux, `%LOCALAPPDATA%\hmtl\cache.json` on Windows) and TOML configuration (`~/.config/hmtl/config.toml` on Linux, `%APPDATA%\hmtl\config.toml` on Windows)
 
 ## Dependencies
@@ -129,6 +130,7 @@ theme = "system"
 compact_mode = false
 minimize_to_tray = true
 check_updates = true
+notify_weekly_reset = true
 ```
 
 ## FAQ

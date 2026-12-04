@@ -12,6 +12,7 @@ use crate::cache;
 use crate::config::{Config, MIN_REFRESH_SECONDS, MIN_TIMEOUT_SECONDS};
 use crate::icons::{TrayStatus, WindowBadgeKind};
 use crate::model::{ProviderId, QuotaSnapshot};
+use crate::notify;
 use crate::providers;
 
 /// Commands sent from the system tray menu or click action to the tray host loop.
@@ -760,12 +761,13 @@ fn spawn_refresh(cfg: &Config) -> mpsc::Receiver<Result<QuotaSnapshot>> {
     let (tx, rx) = mpsc::channel();
     let enabled = cfg.enabled_providers.clone();
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(MIN_TIMEOUT_SECONDS));
+    let notify_resets = cfg.notify_weekly_reset;
     thread::spawn(move || {
         let res = providers::probe_all(&enabled, timeout);
         if let Ok(ref snap) = res
             && let Ok(cache_path) = cache::default_cache_path()
         {
-            let _ = cache::save(&cache_path, snap);
+            let _ = notify::save_and_notify(&cache_path, snap, notify_resets);
         }
         let _ = tx.send(res);
     });
